@@ -6,6 +6,12 @@ The one generic driver used for every vendor.
 The driver reads ``netmiko_device_type``, ``pre_commands`` and
 ``fetch_commands`` from a ``VendorProfile`` and does not contain any
 vendor-specific logic. Adding a vendor is a YAML file, not a Python class.
+
+For the ``custom`` profile, ``device.custom_command`` (when set) overrides
+``profile.fetch_commands``. This is the universal-vendor escape hatch: the
+user types the fetch command themselves in ``device add --custom-command``.
+No other profile accepts a per-device override — a vendor profile's fetch
+command is part of its contract with ``invalid_patterns``/``min_length``.
 """
 
 from __future__ import annotations
@@ -68,13 +74,30 @@ class Driver:
         try:
             return ConnectHandler(**kwargs)
         except NetmikoAuthenticationException as exc:
-            raise DriverError(f"authentication failed for {self._device.host}") from exc
+            raise DriverError(
+                f"authentication failed for {self._device.host}"
+            ) from exc
         except NetmikoTimeoutException as exc:
-            raise DriverError(f"timeout connecting to {self._device.host}") from exc
+            raise DriverError(
+                f"timeout connecting to {self._device.host}"
+            ) from exc
         except NetmikoBaseException as exc:
             raise DriverError(f"connection error: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - netmiko can raise a variety
             raise DriverError(f"unexpected connection error: {exc}") from exc
+
+    def _fetch_commands(self) -> list[str]:
+        """Return the commands to run on the device.
+
+        For the ``custom`` profile with a per-device override, that override
+        wins. Otherwise the profile's ``fetch_commands`` are used unchanged.
+        """
+        if (
+            self._profile.id == "custom"
+            and self._device.custom_command
+        ):
+            return [self._device.custom_command]
+        return list(self._profile.fetch_commands)
 
     def fetch(self) -> FetchResult:
         """Open a connection, run pre_commands, run fetch_commands, concatenate."""
@@ -90,7 +113,7 @@ class Driver:
                 conn.send_command(cmd, read_timeout=30)
 
             chunks: list[str] = []
-            for cmd in self._profile.fetch_commands:
+            for cmd in self._fetch_commands():
                 chunks.append(conn.send_command(cmd, read_timeout=60))
 
             text = "\n".join(chunks)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import sys
 
 from PySide6.QtWidgets import QApplication
@@ -14,10 +15,24 @@ from tidemark.store.git_repo import ConfigRepo
 from tidemark.store.paths import default_paths
 
 
+def _install_signal_handlers(app: QApplication) -> None:
+    """Route SIGINT/SIGTERM through ``app.quit()`` so the window's own
+    close guard runs. Without this, a logout kills the process mid-apply
+    and the user's ``write memory`` may never happen."""
+    def _quit(*_args: object) -> None:
+        app.quit()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _quit)
+        except (ValueError, OSError):
+            # Signal handlers can only be installed on the main thread,
+            # and not for every signal in every environment.
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
 
-    # --version / --help without booting Qt
     if "--version" in argv[1:]:
         print(f"tidemark-gui {__version__}")
         return 0
@@ -33,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         paths.ensure_dirs()
         db = Database(paths.db_path)
         migrate(db)
-        ConfigRepo(paths.configs_git_dir)  # ensure the configs repo exists on first boot
+        ConfigRepo(paths.configs_git_dir)
 
         from tidemark.core.credentials import read_credentials
         from tidemark.core.engine import DirectBackupRunner
@@ -49,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("Tidemark")
     app.setApplicationVersion(__version__)
     apply_theme(app)
+
+    _install_signal_handlers(app)
 
     window = MainWindow(db, paths, runner, demo=demo)
     window.show()

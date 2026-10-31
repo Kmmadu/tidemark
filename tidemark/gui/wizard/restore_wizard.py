@@ -12,11 +12,18 @@ Pages:
 The wizard never applies without a matching token and acknowledgements, and
 never saves startup-config without verifying the post-state first
 (``apply_restore`` enforces this).
+
+While a restore is running, ``reject()`` and ``closeEvent`` are no-ops and
+Back/Cancel are disabled. Killing the process mid-apply is not prevented
+by the UI — the recovery path is the pre-restore snapshot plus the
+``restore_attempts`` row, which ``sweep_stale()`` reports as ``unverified``
+on the next startup. See ``tidemark.core.restore`` for the full flow.
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -35,12 +42,11 @@ from tidemark.core.restore import (
     RestoreConfirmationError,
     RestoreError,
     RestoreModeError,
-    RestorePlanStaleError,
     SnapshotIntegrityError,
-    apply_restore,
     plan_restore,
 )
 from tidemark.core.restore_risk_ios import Severity
+from tidemark.gui.workers.restore_worker import RestoreWorker
 from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
 from tidemark.store.paths import Paths
@@ -227,6 +233,8 @@ class RestoreWizard(QWizard):
         self._paths = paths
         self._device = device
         self._holder: dict = {}
+        self._restore_worker: RestoreWorker | None = None
+        self._restore_running: bool = False
 
         self.setWindowTitle(f"Restore — {device.name}")
         self.resize(760, 560)
@@ -257,6 +265,18 @@ class RestoreWizard(QWizard):
 
         self.currentIdChanged.connect(self._on_page_changed)
 
+    # Prevent closing the wizard mid-apply.
+    def reject(self) -> None:  # noqa: D401 - Qt override
+        if self._restore_running:
+            return
+        super().reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
+        if self._restore_running:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _on_page_changed(self, page_id: int) -> None:
         current = self.page(page_id)
         if current is self._plan_page:
@@ -267,7 +287,7 @@ class RestoreWizard(QWizard):
         elif current is self._confirm_page:
             self._rebuild_plan_and_token()
         elif current is self._progress_page:
-            self._run_restore()
+            self._start_restore()
 
     def _rebuild_plan_and_token(self) -> None:
         snap_id = self._snapshot_page.selected_snapshot_id()
@@ -294,7 +314,7 @@ class RestoreWizard(QWizard):
         self._holder["token"] = plan.confirm_token
         self._confirm_page.set_token(plan.confirm_token)
 
-    def _run_restore(self) -> None:
+    def _start_restore(self) -> None:
         plan = self._holder.get("plan")
         if plan is None:
             self._result_label.setText("No plan to apply.")
@@ -314,20 +334,52 @@ class RestoreWizard(QWizard):
         credentials = read_credentials(prompt_device=self._device.name)
         config_repo = ConfigRepo(self._paths.configs_git_dir)
 
-        def on_progress(msg: str) -> None:
-            self._progress_label.setText(msg)
+        worker = RestoreWorker(
+            plan, typed_token, acknowledged, credentials,
+            self._db, config_repo,
+        )
+        worker.progress.connect(self._on_worker_progress)
+        worker.finished.connect(self._on_worker_finished)
+        worker.failed.connect(self._on_worker_failed)
+        worker.done.connect(self._on_worker_done)
 
-        try:
-            outcome = apply_restore(
-                plan, typed_token, acknowledged, credentials,
-                self._db, config_repo, on_progress=on_progress,
-            )
-        except (RestoreConfirmationError, RestorePlanStaleError) as exc:
-            self._result_label.setText(f"Refused: {exc}")
-            return
-        except RestoreError as exc:
-            self._result_label.setText(
-                f"Restore ended {exc}. If the device is unreachable, "
-                f"reload it to roll back to the pre-restore startup-config.")
-            return
+        self._restore_worker = worker
+        self._restore_running = True
+        self._disable_navigation()
+
+        worker.start()
+
+    def _on_worker_progress(self, msg: str) -> None:
+        self._progress_label.setText(msg)
+
+    def _on_worker_finished(self, outcome) -> None:  # noqa: ANN001
         self._result_label.setText(f"Restore finished: {outcome.value}")
+
+    def _on_worker_failed(self, message: str) -> None:
+        self._result_label.setText(
+            f"Restore ended: {message}. If the device is unreachable, reload "
+            f"it to roll back to the pre-restore startup-config."
+        )
+
+    def _on_worker_done(self) -> None:
+        self._restore_running = False
+        self._restore_worker = None
+        self._enable_navigation()
+
+    def _disable_navigation(self) -> None:
+        # Hide Back and Cancel on the progress page while running.
+        self.setOption(QWizard.WizardOption.NoBackButtonOnLastPage, True)
+        back = self.button(QWizard.WizardButton.BackButton)
+        cancel = self.button(QWizard.WizardButton.CancelButton)
+        if back is not None:
+            back.setEnabled(False)
+        if cancel is not None:
+            cancel.setEnabled(False)
+
+    def _enable_navigation(self) -> None:
+        back = self.button(QWizard.WizardButton.BackButton)
+        cancel = self.button(QWizard.WizardButton.CancelButton)
+        if back is not None:
+            back.setEnabled(True)
+        if cancel is not None:
+            cancel.setEnabled(True)

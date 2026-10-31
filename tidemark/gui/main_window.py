@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QListWidget,
@@ -18,6 +18,7 @@ from tidemark.gui.pages.dashboard import DashboardPage
 from tidemark.gui.pages.devices import DevicesPage
 from tidemark.gui.pages.history import HistoryPage
 from tidemark.gui.pages.settings import SettingsPage
+from tidemark.gui.wizard.restore_wizard import RestoreWizard
 from tidemark.store.db import Database
 from tidemark.store.paths import Paths
 
@@ -97,3 +98,17 @@ class MainWindow(QMainWindow):
     def _on_backup_all(self) -> None:
         self._sidebar.setCurrentRow(0)
         self._dashboard._on_backup_all()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
+        """Block quit while any wizard is mid-apply.
+
+        The wizard's own ``closeEvent`` already blocks its own close; this
+        guard also stops the parent window from being torn down while a
+        child wizard is running an ``apply_restore`` — a torn-down wizard
+        would release the SSH connection mid ``write memory``.
+        """
+        for w in self.findChildren(RestoreWizard):
+            if getattr(w, "_restore_running", False):
+                event.ignore()
+                return
+        super().closeEvent(event)
