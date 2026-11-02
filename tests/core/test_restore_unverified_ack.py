@@ -31,6 +31,8 @@ def _setup(tmp_path: Path):
     db = Database(tmp_path / "t.db")
     migrate(db)
     repo = ConfigRepo(tmp_path / "configs")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
     device = DeviceRepo(db).add(Device(
         name="core", host="10.0.0.1", port=22,
         profile_id="cisco_ios", credential_ref="default",
@@ -40,8 +42,10 @@ def _setup(tmp_path: Path):
                  "hostname r1\ninterface Gi0/1\n ip address 10.0.0.1 255.255.255.0\n"):
         with patch.object(engine_mod.Driver, "fetch",
                           return_value=FetchResult(text=text)):
-            backup_and_persist(device, profile, Credentials("u", "p"),
-                               db, repo, retries=0)
+            backup_and_persist(
+                device, profile, Credentials("u", "p"),
+                db, repo, state_dir=state_dir, retries=0,
+            )
     return db, repo, device, profile
 
 
@@ -70,6 +74,7 @@ def test_refuses_with_unverified_present(tmp_path: Path) -> None:
         apply_restore(
             plan, plan.confirm_token, plan.high_risk_codes,
             Credentials("u", "p"), db, repo,
+            state_dir=tmp_path / "state",
         )
 
 
@@ -87,6 +92,7 @@ def test_acknowledge_allows_apply(tmp_path: Path) -> None:
         outcome = apply_restore(
             plan, plan.confirm_token, plan.high_risk_codes,
             Credentials("u", "p"), db, repo,
+            state_dir=tmp_path / "state",
             acknowledge_unverified_ids=[unv.id],
         )
     assert outcome is AttemptOutcome.SUCCESS

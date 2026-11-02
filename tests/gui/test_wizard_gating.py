@@ -26,6 +26,8 @@ def _seeded(tmp_path: Path):
     db = Database(tmp_path / "t.db")
     migrate(db)
     repo = ConfigRepo(tmp_path / "configs")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
     device = DeviceRepo(db).add(Device(
         name="core", host="10.0.0.1", port=22,
         profile_id="cisco_ios", credential_ref="default",
@@ -35,8 +37,10 @@ def _seeded(tmp_path: Path):
                  "hostname r1\ninterface Gi0/1\n ip address 10.0.0.1 255.255.255.0\n"):
         with patch.object(engine_mod.Driver, "fetch",
                           return_value=FetchResult(text=text)):
-            backup_and_persist(device, profile, Credentials("u", "p"),
-                               db, repo, retries=0)
+            backup_and_persist(
+                device, profile, Credentials("u", "p"),
+                db, repo, state_dir=state_dir, retries=0,
+            )
     paths = Paths(config_dir=tmp_path, data_dir=tmp_path, state_dir=tmp_path)
     paths.ensure_dirs()
     return db, paths, device
@@ -52,9 +56,6 @@ def test_confirm_page_requires_exact_token(tmp_path: Path, qapp) -> None:
     db, paths, device = _seeded(tmp_path)
     wizard = RestoreWizard(db, paths, device)
 
-    # Force the wizard to compute the plan by simulating what
-    # ``_on_page_changed`` does when entering the plan page, without
-    # depending on QWizard.next() internals.
     wizard._rebuild_plan_and_token()  # noqa: SLF001 - test introspection
     plan = wizard._holder.get("plan")  # noqa: SLF001
     assert plan is not None, "plan should be computed from seeded snapshots"
@@ -63,7 +64,6 @@ def test_confirm_page_requires_exact_token(tmp_path: Path, qapp) -> None:
     for cb in wizard._plan_page._ack.values():  # noqa: SLF001
         cb.setChecked(True)
 
-    # Confirm page gating.
     wizard._confirm_page._typed.setText("wrong")  # noqa: SLF001
     assert not wizard._confirm_page.isComplete()  # noqa: SLF001
     wizard._confirm_page._typed.setText(plan.confirm_token)  # noqa: SLF001

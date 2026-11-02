@@ -28,6 +28,8 @@ def test_revert_creates_new_snapshot_and_commit(tmp_path: Path) -> None:
     db = Database(tmp_path / "t.db")
     migrate(db)
     repo = ConfigRepo(tmp_path / "configs")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
     device = DeviceRepo(db).add(Device(
         name="core", host="10.0.0.1", port=22,
         profile_id="cisco_ios", credential_ref="default",
@@ -37,8 +39,10 @@ def test_revert_creates_new_snapshot_and_commit(tmp_path: Path) -> None:
     def run(text: str) -> None:
         with patch.object(engine_mod.Driver, "fetch",
                           return_value=FetchResult(text=text)):
-            backup_and_persist(device, profile, Credentials("u", "p"),
-                               db, repo, retries=0)
+            backup_and_persist(
+                device, profile, Credentials("u", "p"),
+                db, repo, state_dir=state_dir, retries=0,
+            )
 
     run("hostname r1\n")
     run("hostname r1\ninterface Gi0/1\n")
@@ -47,4 +51,4 @@ def test_revert_creates_new_snapshot_and_commit(tmp_path: Path) -> None:
     snaps = SnapshotRepo(db).list_for_device(device.id)
     assert len(snaps) == 3
     assert _commits(repo.root) == 3
-    assert snaps[0].sha256 == snaps[2].sha256  # A' has same sha as A
+    assert snaps[0].sha256 == snaps[2].sha256

@@ -31,6 +31,8 @@ def _wizard(tmp_path: Path) -> RestoreWizard:
     db = Database(tmp_path / "t.db")
     migrate(db)
     repo = ConfigRepo(tmp_path / "configs")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
     device = DeviceRepo(db).add(Device(
         name="core", host="10.0.0.1", port=22,
         profile_id="cisco_ios", credential_ref="default",
@@ -39,8 +41,10 @@ def _wizard(tmp_path: Path) -> RestoreWizard:
     for text in (CONFIG1, CONFIG2):
         with patch.object(engine_mod.Driver, "fetch",
                           return_value=FetchResult(text=text)):
-            backup_and_persist(device, profile, Credentials("u", "p"),
-                               db, repo, retries=0)
+            backup_and_persist(
+                device, profile, Credentials("u", "p"),
+                db, repo, state_dir=state_dir, retries=0,
+            )
     paths = Paths(config_dir=tmp_path, data_dir=tmp_path, state_dir=tmp_path)
     paths.ensure_dirs()
     return RestoreWizard(db, paths, device)

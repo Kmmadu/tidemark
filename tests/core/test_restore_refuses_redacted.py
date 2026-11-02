@@ -36,8 +36,10 @@ def _setup(tmp_path: Path):
     def run(text: str) -> None:
         with patch.object(engine_mod.Driver, "fetch",
                           return_value=FetchResult(text=text)):
-            backup_and_persist(device, profile, Credentials("u", "p"),
-                               db, repo, retries=0)
+            backup_and_persist(
+                device, profile, Credentials("u", "p"),
+                db, repo, state_dir=tmp_path / "state", retries=0,
+            )
 
     return db, repo, device, profile, run
 
@@ -56,7 +58,6 @@ def test_refuse_content_marker(tmp_path: Path) -> None:
     db, repo, device, profile, run = _setup(tmp_path)
     run(CONFIG)
     snap = SnapshotRepo(db).list_for_device(device.id)[0]
-    # Rewrite the git content to contain the marker; is_redacted stays 0.
     content = repo.current_content(device.name) or ""
     new_content = content.replace("hostname r1", f"hostname {REDACTED_MARKER}")
     repo.store_normal(device.name, new_content, snap.taken_at_utc)

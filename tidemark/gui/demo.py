@@ -82,8 +82,12 @@ def seed(db: Database, config_repo: ConfigRepo) -> None:
         from tidemark.core import engine as engine_mod
         with patch.object(engine_mod.Driver, "fetch",
                           return_value=FetchResult(text=spec["config"])):
-            backup_and_persist(d, profile, Credentials("demo", "demo"),
-                               db, config_repo, retries=0)
+            backup_and_persist(
+                d, profile, Credentials("demo", "demo"),
+                db, config_repo,
+                state_dir=Path(db.path).parent / "state",
+                retries=0,
+            )
 
 
 def make_context() -> tuple[Database, ConfigRepo, DemoBackupRunner]:

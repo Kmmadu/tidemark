@@ -15,7 +15,9 @@ Flow:
    - Refuses if the profile's ``restore`` is ``none`` or ``file_import``.
    - Refuses if the target snapshot is a pre-restore.
    - Refuses if the target snapshot is redacted (M3.1).
-   - Refuses if the device has an unresolved unverified attempt (M3.1-5).
+   - Takes the per-device lock (M3.1-5b). Fails fast if already held.
+   - Refuses if the device has an unresolved unverified attempt (M3.1-5),
+     **before** the ``no_changes`` short-circuit.
    - Refuses if ``plan_hash`` does not match the current state (recompute).
    - Refuses if the typed token does not equal ``plan.confirm_token``.
    - Refuses if the list of acknowledged high-risk flag codes does not
@@ -31,6 +33,13 @@ Flow:
 The pre-restore snapshot is the safety net: because we do not save until
 verification passes, a device that fails to verify can be reloaded into its
 previous startup-config with no data loss.
+
+M3.1-5b:
+- ``apply_restore`` takes the per-device lock before both the unverified
+  refusal and the ``no_changes`` short-circuit.
+- The unverified-attempt refusal runs before the ``no_changes`` short-circuit:
+  a device with an unresolved unverified attempt must be acknowledged even
+  for a restore that turns out to be a no-op.
 """
 
 from __future__ import annotations
@@ -40,6 +49,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 
 from netmiko import ConnectHandler
 
@@ -63,6 +73,7 @@ from tidemark.core.restore_risk_ios import (
 )
 from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
+from tidemark.store.locks import device_lock
 from tidemark.store.repositories import SettingsRepo, SnapshotRepo
 from tidemark.store.restore_attempts import (
     AttemptOutcome,
@@ -154,7 +165,6 @@ def _read_target_text(
     """Read target text from the git object at ``snapshot.commit_sha``."""
     commit_sha = getattr(snapshot, "commit_sha", None)
     if not commit_sha:
-        from pathlib import Path
         return Path(snapshot.path).read_text(encoding="utf-8")
     rel = f"pre_restore/{_relative_from_path(snapshot.path, config_repo.root)}" \
         if "/pre_restore/" in snapshot.path.replace("\\", "/") else None
@@ -171,7 +181,6 @@ def _read_target_text(
 
 
 def _device_dir_of(snapshot: Snapshot) -> str:
-    from pathlib import Path
     p = Path(snapshot.path)
     parts = p.parts
     for i, part in enumerate(parts):
@@ -181,7 +190,6 @@ def _device_dir_of(snapshot: Snapshot) -> str:
 
 
 def _relative_from_path(path: str, root) -> str:  # noqa: ANN001
-    from pathlib import Path
     p = Path(path).resolve()
     try:
         return str(p.relative_to(Path(root).resolve()))
@@ -326,6 +334,7 @@ def apply_restore(
     db: Database,
     config_repo: ConfigRepo,
     *,
+    state_dir: Path,
     acknowledge_unverified_ids: list[int] | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> AttemptOutcome:
@@ -335,7 +344,7 @@ def apply_restore(
         if on_progress is not None:
             on_progress(msg)
 
-    # 1. Confirmation checks.
+    # 1. Confirmation checks (no state, no device access — safe without a lock).
     if plan.confirm_token != typed_token:
         raise RestoreConfirmationError(
             f"confirmation did not match; expected format "
@@ -348,152 +357,157 @@ def apply_restore(
             f"do not equal plan's high-risk codes {plan.high_risk_codes!r}"
         )
 
-    # 1b. Refuse if the device has an unresolved unverified attempt.
-    unresolved = RestoreAttemptsRepo(db).unresolved_unverified_for_device(
-        plan.device.id or 0
-    )
-    acked = set(acknowledge_unverified_ids or [])
-    still_open = [a for a in unresolved if a.id not in acked]
-    if still_open:
-        ids = ", ".join(str(a.id) for a in still_open)
-        raise UnverifiedAttemptError(
-            f"device {plan.device.name!r} has an unresolved unverified "
-            f"restore attempt (id(s): {ids}). Acknowledge each one by passing "
-            f"--acknowledge-unverified <id> (CLI) or ticking the "
-            f"corresponding checkbox in the wizard, or resolve them with "
-            f"`tidemark restore resolve <id> --note '...'` after inspecting "
-            f"the device."
+    # 2. Take the device lock before doing anything that looks like a claim.
+    with device_lock(state_dir, plan.device.name):
+        # 2a. Refuse if the device has an unresolved unverified attempt.
+        # Runs before the ``no_changes`` short-circuit: a device with an
+        # unresolved unverified attempt must be acknowledged even for a
+        # restore that turns out to be a no-op.
+        unresolved = RestoreAttemptsRepo(db).unresolved_unverified_for_device(
+            plan.device.id or 0
+        )
+        acked = set(acknowledge_unverified_ids or [])
+        still_open = [a for a in unresolved if a.id not in acked]
+        if still_open:
+            ids = ", ".join(str(a.id) for a in still_open)
+            raise UnverifiedAttemptError(
+                f"device {plan.device.name!r} has an unresolved unverified "
+                f"restore attempt (id(s): {ids}). Acknowledge each one by passing "
+                f"--acknowledge-unverified <id> (CLI) or ticking the "
+                f"corresponding checkbox in the wizard, or resolve them with "
+                f"`tidemark restore resolve <id> --note '...'` after inspecting "
+                f"the device."
+            )
+
+        if plan.status == "no_changes":
+            _notify("no changes to apply")
+            return AttemptOutcome.SUCCESS
+
+        # 2b. Staleness check — recompute plan_hash from current state.
+        current_now = normalise(
+            config_repo.current_content(plan.device.name) or "",
+            plan.profile.volatile_patterns,
+        )
+        recomputed = _compute_plan_hash(
+            plan.device.id or 0,
+            plan.target_snapshot.id or 0,
+            current_now.sha256,
+            plan.target_sha256,
+            [f.code for f in plan.risk_flags],
+        )
+        if recomputed != plan.plan_hash:
+            raise RestorePlanStaleError(
+                "device configuration changed since the plan was made; "
+                "re-run restore-plan"
+            )
+
+        # 3. Pre-restore snapshot FIRST. Refuse to touch the device if it fails.
+        attempt_repo = RestoreAttemptsRepo(db)
+        import getpass
+        attempt = attempt_repo.begin(
+            plan.device.id or 0,
+            plan.target_snapshot.id,
+            getpass.getuser(),
+            plan.plan_hash,
         )
 
-    if plan.status == "no_changes":
-        _notify("no changes to apply")
-        return AttemptOutcome.SUCCESS
+        try:
+            _notify("writing pre-restore snapshot")
+            pre_sha = current_now.sha256
+            config_repo.store_pre_restore(
+                plan.device.name, current_now.text, pre_sha, datetime.now(UTC),
+            )
+        except Exception as exc:  # noqa: BLE001
+            attempt_repo.finish(attempt.id or 0, AttemptOutcome.FAILED,
+                                notes=f"pre-restore snapshot failed: {exc}")
+            raise PreRestoreSnapshotError(
+                f"could not write pre-restore snapshot: {exc}"
+            ) from exc
 
-    # 2. Staleness check — recompute plan_hash from current state.
-    current_now = normalise(
-        config_repo.current_content(plan.device.name) or "",
-        plan.profile.volatile_patterns,
-    )
-    recomputed = _compute_plan_hash(
-        plan.device.id or 0,
-        plan.target_snapshot.id or 0,
-        current_now.sha256,
-        plan.target_sha256,
-        [f.code for f in plan.risk_flags],
-    )
-    if recomputed != plan.plan_hash:
-        raise RestorePlanStaleError(
-            "device configuration changed since the plan was made; "
-            "re-run restore-plan"
-        )
+        commands = render_commands(plan.operations)
 
-    # 3. Pre-restore snapshot FIRST. Refuse to touch the device if it fails.
-    attempt_repo = RestoreAttemptsRepo(db)
-    import getpass
-    attempt = attempt_repo.begin(
-        plan.device.id or 0,
-        plan.target_snapshot.id,
-        getpass.getuser(),
-        plan.plan_hash,
-    )
-
-    try:
-        _notify("writing pre-restore snapshot")
-        pre_sha = current_now.sha256
-        config_repo.store_pre_restore(
-            plan.device.name, current_now.text, pre_sha, datetime.now(UTC),
-        )
-    except Exception as exc:  # noqa: BLE001
-        attempt_repo.finish(attempt.id or 0, AttemptOutcome.FAILED,
-                            notes=f"pre-restore snapshot failed: {exc}")
-        raise PreRestoreSnapshotError(
-            f"could not write pre-restore snapshot: {exc}"
-        ) from exc
-
-    commands = render_commands(plan.operations)
-
-    kwargs = {
-        "device_type": plan.profile.netmiko_device_type,
-        "host": plan.device.host,
-        "port": plan.device.port,
-        "username": credentials.username,
-        "password": credentials.password,
-        "conn_timeout": 20,
-    }
-    if plan.profile.requires_enable:
-        kwargs["secret"] = credentials.password
-
-    conn = None
-    try:
-        _notify("connecting to device")
-        conn = ConnectHandler(**kwargs)
+        kwargs = {
+            "device_type": plan.profile.netmiko_device_type,
+            "host": plan.device.host,
+            "port": plan.device.port,
+            "username": credentials.username,
+            "password": credentials.password,
+            "conn_timeout": 20,
+        }
         if plan.profile.requires_enable:
-            conn.enable()
+            kwargs["secret"] = credentials.password
 
-        _notify("sending commands")
-        conn.send_command("configure terminal", expect_string=r"#")
-        for cmd in commands:
-            conn.send_command(cmd, expect_string=r"[#>]", read_timeout=30)
-        conn.send_command("end", expect_string=r"#")
-    except Exception as exc:  # noqa: BLE001
-        if conn is not None:
+        conn = None
+        try:
+            _notify("connecting to device")
+            conn = ConnectHandler(**kwargs)
+            if plan.profile.requires_enable:
+                conn.enable()
+
+            _notify("sending commands")
+            conn.send_command("configure terminal", expect_string=r"#")
+            for cmd in commands:
+                conn.send_command(cmd, expect_string=r"[#>]", read_timeout=30)
+            conn.send_command("end", expect_string=r"#")
+        except Exception as exc:  # noqa: BLE001
+            if conn is not None:
+                try:
+                    conn.disconnect()
+                except Exception:
+                    pass
+            attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
+                                notes=f"command send failed: {exc}")
+            raise RestoreError(f"failed to send commands: {exc}") from exc
+
+        try:
+            _notify("verifying")
+            refetched = conn.send_command("show running-config", read_timeout=60)
+        except Exception as exc:  # noqa: BLE001
             try:
                 conn.disconnect()
             except Exception:
                 pass
-        attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
-                            notes=f"command send failed: {exc}")
-        raise RestoreError(f"failed to send commands: {exc}") from exc
+            attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
+                                notes=f"re-fetch failed: {exc}")
+            raise RestoreError(
+                "device is unreachable after applying commands. "
+                "Reload the device to roll back to the pre-restore "
+                "startup-config. Attempt recorded as unverified."
+            ) from exc
 
-    try:
-        _notify("verifying")
-        refetched = conn.send_command("show running-config", read_timeout=60)
-    except Exception as exc:  # noqa: BLE001
+        refetch_norm = normalise(refetched, plan.profile.volatile_patterns)
+        expected_norm = normalise(plan.expected_post_text, plan.profile.volatile_patterns)
+
+        if refetch_norm.text != expected_norm.text:
+            try:
+                conn.disconnect()
+            except Exception:
+                pass
+            attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
+                                notes="post-restore config does not match expectation")
+            raise RestoreError(
+                "post-restore configuration does not match the plan's expected "
+                "state. The running-config has NOT been saved. Reload the "
+                "device to roll back, or inspect the diff manually."
+            )
+
+        try:
+            _notify("saving startup-config")
+            conn.send_command("write memory", expect_string=r"[#>]", read_timeout=60)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                conn.disconnect()
+            except Exception:
+                pass
+            attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
+                                notes=f"write memory failed: {exc}")
+            raise RestoreError(f"verification passed but save failed: {exc}") from exc
+
         try:
             conn.disconnect()
         except Exception:
             pass
-        attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
-                            notes=f"re-fetch failed: {exc}")
-        raise RestoreError(
-            "device is unreachable after applying commands. "
-            "Reload the device to roll back to the pre-restore "
-            "startup-config. Attempt recorded as unverified."
-        ) from exc
 
-    refetch_norm = normalise(refetched, plan.profile.volatile_patterns)
-    expected_norm = normalise(plan.expected_post_text, plan.profile.volatile_patterns)
-
-    if refetch_norm.text != expected_norm.text:
-        try:
-            conn.disconnect()
-        except Exception:
-            pass
-        attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
-                            notes="post-restore config does not match expectation")
-        raise RestoreError(
-            "post-restore configuration does not match the plan's expected "
-            "state. The running-config has NOT been saved. Reload the "
-            "device to roll back, or inspect the diff manually."
-        )
-
-    try:
-        _notify("saving startup-config")
-        conn.send_command("write memory", expect_string=r"[#>]", read_timeout=60)
-    except Exception as exc:  # noqa: BLE001
-        try:
-            conn.disconnect()
-        except Exception:
-            pass
-        attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
-                            notes=f"write memory failed: {exc}")
-        raise RestoreError(f"verification passed but save failed: {exc}") from exc
-
-    try:
-        conn.disconnect()
-    except Exception:
-        pass
-
-    attempt_repo.finish(attempt.id or 0, AttemptOutcome.SUCCESS)
-    _notify("restore verified and saved")
-    return AttemptOutcome.SUCCESS
+        attempt_repo.finish(attempt.id or 0, AttemptOutcome.SUCCESS)
+        _notify("restore verified and saved")
+        return AttemptOutcome.SUCCESS

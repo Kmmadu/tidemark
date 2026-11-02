@@ -37,6 +37,8 @@ def _setup(tmp_path: Path):
     db = Database(tmp_path / "t.db")
     migrate(db)
     repo = ConfigRepo(tmp_path / "configs")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
     device = DeviceRepo(db).add(Device(
         name="core", host="10.0.0.1", port=22,
         profile_id="cisco_ios", credential_ref="default",
@@ -46,8 +48,10 @@ def _setup(tmp_path: Path):
     def run(text: str) -> None:
         with patch.object(engine_mod.Driver, "fetch",
                           return_value=FetchResult(text=text)):
-            backup_and_persist(device, profile, Credentials("u", "p"),
-                               db, repo, retries=0)
+            backup_and_persist(
+                device, profile, Credentials("u", "p"),
+                db, repo, state_dir=state_dir, retries=0,
+            )
 
     return db, repo, device, profile, run
 
@@ -85,7 +89,7 @@ def test_plan_hash_stable(tmp_path: Path) -> None:
     run(CONFIG1)
     run(CONFIG2)
     snaps = SnapshotRepo(db).list_for_device(device.id)
-    target = snaps[-1]  # oldest snapshot = CONFIG1
+    target = snaps[-1]
     plan_a = plan_restore(device, profile, target.id or 0, db, repo)
     plan_b = plan_restore(device, profile, target.id or 0, db, repo)
     assert plan_a.plan_hash == plan_b.plan_hash
@@ -108,7 +112,7 @@ def test_plan_expected_post_overwrites_ip(tmp_path: Path) -> None:
     run(CONFIG1)
     run(CONFIG2)
     snaps = SnapshotRepo(db).list_for_device(device.id)
-    target = snaps[-1]  # CONFIG1
+    target = snaps[-1]
     plan = plan_restore(device, profile, target.id or 0, db, repo)
     assert plan.status == "ready"
     assert "ip address 10.0.0.1 255.255.255.0" in plan.expected_post_text
