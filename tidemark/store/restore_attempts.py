@@ -1,16 +1,17 @@
 """
 tidemark.store.restore_attempts
 ───────────────────────────────
-Audit log of restore attempts. Written before any SSH work, so a crash
-between "user typed the token" and "connected to the device" leaves a
-``pending`` row that the next session can flag as ``unverified``.
+Audit log of restore attempts.
 
-M3.1-5:
-- Adds ``resolved`` outcome. A later row with this outcome and a note
-  acknowledges that a human has inspected the device after an
-  ``unverified`` attempt.
-- ``unresolved_unverified_for_device`` returns every ``unverified`` attempt
-  whose id is not covered by a later ``resolved`` row for the same device.
+M3.1-5b:
+- ``resolves_attempt_id`` FK column replaces the ``notes LIKE`` match.
+- ``restore_attempt_acks`` records explicit "I saw this" acknowledgements
+  from ``--acknowledge-unverified``.
+- ``unresolved_unverified_for_device`` checks both columns: an unverified
+  attempt is considered unresolved until it is either resolved or
+  acknowledged. Existing ``resolved`` rows from before v4 fall back to a
+  ``LIKE`` match on ``notes`` — this is the only place the marker text is
+  read, and only for rows where ``resolves_attempt_id`` is NULL.
 """
 
 from __future__ import annotations
@@ -104,7 +105,8 @@ class RestoreAttemptsRepo:
         operator: str,
     ) -> RestoreAttempt:
         """Record that a human has inspected the device after an unverified
-        attempt. Writes a new row; the original unverified row stays."""
+        attempt. Writes a new row whose ``resolves_attempt_id`` points at
+        the original; the original row is untouched."""
         original = self.get_by_id(attempt_id)
         if original is None:
             raise ValueError(f"restore attempt {attempt_id} not found")
@@ -118,8 +120,8 @@ class RestoreAttemptsRepo:
             """
             INSERT INTO restore_attempts
                 (device_id, snapshot_id, started_at_utc, finished_at_utc,
-                 outcome, operator, plan_hash, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 outcome, operator, plan_hash, notes, resolves_attempt_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 original.device_id,
@@ -130,6 +132,7 @@ class RestoreAttemptsRepo:
                 operator,
                 original.plan_hash,
                 f"resolves attempt {attempt_id}: {note}",
+                attempt_id,
             ),
         )
         return RestoreAttempt(
@@ -144,6 +147,34 @@ class RestoreAttemptsRepo:
             notes=f"resolves attempt {attempt_id}: {note}",
         )
 
+    def acknowledge(
+        self,
+        attempt_id: int,
+        acked_attempt_id: int,
+        operator: str,
+    ) -> None:
+        """Record that attempt ``attempt_id`` explicitly acknowledged
+        ``acked_attempt_id`` via ``--acknowledge-unverified``. Idempotent."""
+        self._db.conn.execute(
+            """
+            INSERT OR IGNORE INTO restore_attempt_acks
+                (attempt_id, acked_attempt_id, acked_at_utc, operator)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                attempt_id, acked_attempt_id,
+                datetime.now(UTC).isoformat(), operator,
+            ),
+        )
+
+    def attempt_acks(self, attempt_id: int) -> list[int]:
+        rows = self._db.conn.execute(
+            "SELECT acked_attempt_id FROM restore_attempt_acks "
+            "WHERE attempt_id = ? ORDER BY acked_attempt_id",
+            (attempt_id,),
+        )
+        return [int(r["acked_attempt_id"]) for r in rows]
+
     def get_by_id(self, attempt_id: int) -> RestoreAttempt | None:
         row = self._db.conn.execute(
             "SELECT * FROM restore_attempts WHERE id = ?", (attempt_id,)
@@ -151,8 +182,8 @@ class RestoreAttemptsRepo:
         return _row_to_attempt(row) if row else None
 
     def unresolved_unverified_for_device(self, device_id: int) -> list[RestoreAttempt]:
-        """Return every ``unverified`` attempt whose id is not named in a
-        later ``resolved`` row for the same device."""
+        """Return every ``unverified`` attempt that has not been resolved or
+        acknowledged, directly or transitively."""
         rows = self._db.conn.execute(
             """
             SELECT a.* FROM restore_attempts a
@@ -162,7 +193,15 @@ class RestoreAttemptsRepo:
                   SELECT 1 FROM restore_attempts r
                   WHERE r.device_id = a.device_id
                     AND r.outcome = ?
-                    AND r.notes LIKE '%resolves attempt ' || a.id || ':%'
+                    AND (
+                      r.resolves_attempt_id = a.id
+                      OR (r.resolves_attempt_id IS NULL
+                          AND r.notes LIKE '%resolves attempt ' || a.id || ':%')
+                    )
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM restore_attempt_acks c
+                  WHERE c.acked_attempt_id = a.id
               )
             ORDER BY a.id
             """,
@@ -175,8 +214,8 @@ class RestoreAttemptsRepo:
         return [_row_to_attempt(r) for r in rows]
 
     def last_unverified_for_device(self, device_id: int) -> RestoreAttempt | None:
-        """Return the most recent ``unverified`` attempt, resolved or not.
-        Kept for the wizard's informational warning."""
+        """Most recent ``unverified`` attempt, resolved or not. Used by the
+        wizard's informational warning on the snapshot page."""
         row = self._db.conn.execute(
             """
             SELECT * FROM restore_attempts

@@ -97,7 +97,7 @@ _MIGRATIONS: list[tuple[int, list[str]]] = [
             "CREATE INDEX idx_attempts_outcome ON restore_attempts(outcome, started_at_utc)",
         ],
     ),
-        (
+    (
         3,
         [
             # M3.1: snapshots record whether their content was redacted at
@@ -105,6 +105,24 @@ _MIGRATIONS: list[tuple[int, list[str]]] = [
             # content-marker check in plan_restore covers pre-v3 rows that
             # were redacted before the marker existed.
             "ALTER TABLE snapshots ADD COLUMN is_redacted INTEGER NOT NULL DEFAULT 0",
+        ],
+    ),
+    (
+        4,
+        [
+            # M3.1-5b: replaces the fragile `notes LIKE` lookup with a real
+            # FK column, and records explicit acks from --acknowledge-unverified.
+            "ALTER TABLE restore_attempts ADD COLUMN resolves_attempt_id INTEGER REFERENCES restore_attempts(id)",
+            """
+            CREATE TABLE restore_attempt_acks (
+                attempt_id        INTEGER NOT NULL REFERENCES restore_attempts(id),
+                acked_attempt_id  INTEGER NOT NULL REFERENCES restore_attempts(id),
+                acked_at_utc      TEXT NOT NULL,
+                operator          TEXT NOT NULL,
+                PRIMARY KEY (attempt_id, acked_attempt_id)
+            )
+            """,
+            "CREATE INDEX idx_attempt_acks_acked ON restore_attempt_acks(acked_attempt_id)",
         ],
     ),
 ]

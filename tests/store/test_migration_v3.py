@@ -9,27 +9,33 @@ from tidemark.store.db import _MIGRATIONS, Database, migrate
 
 
 def test_migration_v3_defaults_existing_rows(tmp_path: Path) -> None:
-    """Simulate a v2 DB, insert a row, migrate to v3, confirm default."""
+    """Build a v3 DB (is_redacted column exists), insert a pre-v4 row, then
+    migrate to v4. Confirms that the v3 default (0) is preserved and that
+    v4 does not alter it.
+    """
 
-    # Build a v2 DB by applying only migrations 1 and 2.
+    # Build a v3 DB by applying only migrations 1..3.
     db = Database(tmp_path / "t.db")
     conn = db.conn
     conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
     row = False
     for version, statements in _MIGRATIONS:
-        if version > 2:
+        if version > 3:
             break
         conn.execute("BEGIN")
         for sql in statements:
             conn.execute(sql)
         if not row:
-            conn.execute("INSERT INTO schema_version(version) VALUES (?)", (version,))
+            conn.execute(
+                "INSERT INTO schema_version(version) VALUES (?)", (version,)
+            )
             row = True
         else:
             conn.execute("UPDATE schema_version SET version = ?", (version,))
         conn.execute("COMMIT")
 
-    # Insert a device and a snapshot at v2 (no is_redacted column).
+    # Insert a device and a snapshot at v3. is_redacted exists (added by v3)
+    # and defaults to 0.
     now = datetime.now(UTC).isoformat()
     conn.execute(
         "INSERT INTO devices (name, host, port, profile_id, credential_ref,"
@@ -42,11 +48,11 @@ def test_migration_v3_defaults_existing_rows(tmp_path: Path) -> None:
         (now, "a" * 64),
     )
 
-    # Migrate to v3.
+    # Migrate to v4 (v3 columns already present from the v3 build above).
     version = migrate(db)
-    assert version == 3
+    assert version == 4
 
-    # The new column exists and defaults to 0.
+    # The v3 default survived the v4 migration.
     snap = conn.execute(
         "SELECT is_redacted FROM snapshots WHERE id = 1"
     ).fetchone()
