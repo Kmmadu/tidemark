@@ -27,5 +27,6 @@ def xdg(tmp_path: Path) -> Path:
 
 
 def test_resolve_requires_note(xdg: Path) -> None:
+    """argparse rejects a missing --note with exit 2."""
     r = _run(["restore", "resolve", "1"], xdg)
-    assert r.returncode == 2  # argparse missing required --note
+    assert r.returncode == 2
