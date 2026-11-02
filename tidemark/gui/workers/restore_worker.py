@@ -8,6 +8,10 @@ The ``RestoreWorker`` wraps the synchronous ``apply_restore`` call in a
 commands and ``write memory`` would leave the device in exactly the state
 the verify-before-save design exists to make recoverable. The wizard
 therefore disables Back/Cancel while the worker is running.
+
+M3.1-5: ``acknowledge_unverified_ids`` is passed through to ``apply_restore``
+so the wizard can express "I have inspected this device after a prior
+unverified attempt."
 """
 
 from __future__ import annotations
@@ -51,6 +55,8 @@ class RestoreWorker(QObject):
         credentials: Credentials,
         db: Database,
         config_repo: ConfigRepo,
+        *,
+        acknowledge_unverified_ids: list[int] | None = None,
     ) -> None:
         super().__init__()
         self._plan = plan
@@ -59,6 +65,7 @@ class RestoreWorker(QObject):
         self._credentials = credentials
         self._db = db
         self._config_repo = config_repo
+        self._acknowledge_unverified_ids = acknowledge_unverified_ids or []
         self._cancel = threading.Event()
         self._signals = _Signals()
 
@@ -92,6 +99,7 @@ class RestoreWorker(QObject):
                     self._credentials,
                     self._db,
                     self._config_repo,
+                    acknowledge_unverified_ids=self._acknowledge_unverified_ids,
                     on_progress=self._signals.progress.emit,
                 )
                 self._signals.finished.emit(outcome)

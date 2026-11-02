@@ -15,6 +15,7 @@ Flow:
    - Refuses if the profile's ``restore`` is ``none`` or ``file_import``.
    - Refuses if the target snapshot is a pre-restore.
    - Refuses if the target snapshot is redacted (M3.1).
+   - Refuses if the device has an unresolved unverified attempt (M3.1-5).
    - Refuses if ``plan_hash`` does not match the current state (recompute).
    - Refuses if the typed token does not equal ``plan.confirm_token``.
    - Refuses if the list of acknowledged high-risk flag codes does not
@@ -30,13 +31,6 @@ Flow:
 The pre-restore snapshot is the safety net: because we do not save until
 verification passes, a device that fails to verify can be reloaded into its
 previous startup-config with no data loss.
-
-M3.1 additions:
-- ``plan_restore`` refuses three ways:
-    (a) the target snapshot has ``is_redacted=True``;
-    (b) the target content contains the redaction marker;
-    (c) ``store_raw`` is currently false (pre-restore snapshot would be
-        redacted and useless for recovery).
 """
 
 from __future__ import annotations
@@ -102,6 +96,10 @@ class SnapshotIntegrityError(RestoreError):
 
 class PreRestoreSnapshotError(RestoreError):
     """Raised when the pre-restore snapshot cannot be written."""
+
+
+class UnverifiedAttemptError(RestoreError):
+    """Raised when a device has an unresolved unverified restore attempt."""
 
 
 # ── Data classes ────────────────────────────────────────────────────────────
@@ -225,7 +223,6 @@ def plan_restore(
             "pre-restore snapshots cannot be used as restore targets"
         )
 
-    # M3.1 refusal (a): snapshot was stored with redaction enabled.
     if getattr(target, "is_redacted", False):
         raise RestoreModeError(
             f"snapshot {target.id} was stored with redaction "
@@ -236,16 +233,12 @@ def plan_restore(
 
     target_text = _read_target_text(config_repo, target)
 
-    # M3.1 refusal (b): defence in depth, catch pre-v3 rows whose
-    # is_redacted column defaults to 0 but whose content is redacted.
     if contains_redaction_marker(target_text):
         raise RestoreModeError(
             f"snapshot {target.id} content contains {REDACTED_MARKER!r}; "
             f"restoring it would set real secrets to the placeholder text."
         )
 
-    # M3.1 refusal (c): store_raw is off, so the pre-restore snapshot
-    # we would capture would be redacted and useless for recovery.
     store_raw_now = (
         SettingsRepo(db).get("store_raw") or "true"
     ).lower() == "true"
@@ -333,6 +326,7 @@ def apply_restore(
     db: Database,
     config_repo: ConfigRepo,
     *,
+    acknowledge_unverified_ids: list[int] | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> AttemptOutcome:
     """Apply the plan. See module docstring for the full flow."""
@@ -352,6 +346,23 @@ def apply_restore(
         raise RestoreConfirmationError(
             f"acknowledged high-risk codes {sorted(acknowledged_high_risks)!r} "
             f"do not equal plan's high-risk codes {plan.high_risk_codes!r}"
+        )
+
+    # 1b. Refuse if the device has an unresolved unverified attempt.
+    unresolved = RestoreAttemptsRepo(db).unresolved_unverified_for_device(
+        plan.device.id or 0
+    )
+    acked = set(acknowledge_unverified_ids or [])
+    still_open = [a for a in unresolved if a.id not in acked]
+    if still_open:
+        ids = ", ".join(str(a.id) for a in still_open)
+        raise UnverifiedAttemptError(
+            f"device {plan.device.name!r} has an unresolved unverified "
+            f"restore attempt (id(s): {ids}). Acknowledge each one by passing "
+            f"--acknowledge-unverified <id> (CLI) or ticking the "
+            f"corresponding checkbox in the wizard, or resolve them with "
+            f"`tidemark restore resolve <id> --note '...'` after inspecting "
+            f"the device."
         )
 
     if plan.status == "no_changes":
@@ -399,10 +410,8 @@ def apply_restore(
             f"could not write pre-restore snapshot: {exc}"
         ) from exc
 
-    # 4. Build commands from the plan's operations (single source of truth).
     commands = render_commands(plan.operations)
 
-    # 5. Connect and send.
     kwargs = {
         "device_type": plan.profile.netmiko_device_type,
         "host": plan.device.host,
@@ -436,7 +445,6 @@ def apply_restore(
                             notes=f"command send failed: {exc}")
         raise RestoreError(f"failed to send commands: {exc}") from exc
 
-    # 6. Re-fetch and verify BEFORE saving.
     try:
         _notify("verifying")
         refetched = conn.send_command("show running-config", read_timeout=60)
@@ -469,7 +477,6 @@ def apply_restore(
             "device to roll back, or inspect the diff manually."
         )
 
-    # 7. Save.
     try:
         _notify("saving startup-config")
         conn.send_command("write memory", expect_string=r"[#>]", read_timeout=60)
