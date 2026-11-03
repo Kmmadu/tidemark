@@ -58,7 +58,9 @@ def _setup(tmp_path: Path):
 def _plan_with_operations(db, repo, device, profile):
     snaps = SnapshotRepo(db).list_for_device(device.id)
     target = snaps[-1]
-    plan = plan_restore(device, profile, target.id or 0, db, repo)
+    plan = plan_restore(
+        device, profile, target.id or 0, db, repo, current_text=CONFIG3,
+    )
     assert plan.status == "ready", "test setup must produce a non-empty plan"
     return plan
 

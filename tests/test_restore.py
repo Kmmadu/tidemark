@@ -66,7 +66,10 @@ def test_plan_mode_none_rejected(tmp_path: Path) -> None:
     snaps = SnapshotRepo(db).list_for_device(device.id)
     target_id = snaps[0].id
     with pytest.raises(RestoreModeError):
-        plan_restore(device, profile_with_none, target_id, db, repo)
+        plan_restore(
+            device, profile_with_none, target_id, db, repo,
+            current_text=CONFIG1,
+        )
 
 
 def test_plan_target_pre_restore_rejected(tmp_path: Path) -> None:
@@ -81,7 +84,9 @@ def test_plan_target_pre_restore_rejected(tmp_path: Path) -> None:
         size=len(CONFIG1), kind="pre_restore",
     ))
     with pytest.raises(RestoreConfirmationError):
-        plan_restore(device, profile, pre.id or 0, db, repo)
+        plan_restore(
+            device, profile, pre.id or 0, db, repo, current_text=CONFIG1,
+        )
 
 
 def test_plan_hash_stable(tmp_path: Path) -> None:
@@ -90,8 +95,12 @@ def test_plan_hash_stable(tmp_path: Path) -> None:
     run(CONFIG2)
     snaps = SnapshotRepo(db).list_for_device(device.id)
     target = snaps[-1]
-    plan_a = plan_restore(device, profile, target.id or 0, db, repo)
-    plan_b = plan_restore(device, profile, target.id or 0, db, repo)
+    plan_a = plan_restore(
+        device, profile, target.id or 0, db, repo, current_text=CONFIG2,
+    )
+    plan_b = plan_restore(
+        device, profile, target.id or 0, db, repo, current_text=CONFIG2,
+    )
     assert plan_a.plan_hash == plan_b.plan_hash
     assert plan_a.confirm_token == f"core@{target.id}"
 
@@ -102,8 +111,10 @@ def test_plan_confirms_token_removals_suffix(tmp_path: Path) -> None:
     run(CONFIG2)
     snaps = SnapshotRepo(db).list_for_device(device.id)
     target = snaps[-1]
-    plan = plan_restore(device, profile, target.id or 0, db, repo,
-                        allow_removals=True)
+    plan = plan_restore(
+        device, profile, target.id or 0, db, repo,
+        current_text=CONFIG2, allow_removals=True,
+    )
     assert plan.confirm_token.endswith("+rm")
 
 
@@ -113,7 +124,9 @@ def test_plan_expected_post_overwrites_ip(tmp_path: Path) -> None:
     run(CONFIG2)
     snaps = SnapshotRepo(db).list_for_device(device.id)
     target = snaps[-1]
-    plan = plan_restore(device, profile, target.id or 0, db, repo)
+    plan = plan_restore(
+        device, profile, target.id or 0, db, repo, current_text=CONFIG2,
+    )
     assert plan.status == "ready"
     assert "ip address 10.0.0.1 255.255.255.0" in plan.expected_post_text
     assert "ip address 10.0.0.2 255.255.255.0" not in plan.expected_post_text

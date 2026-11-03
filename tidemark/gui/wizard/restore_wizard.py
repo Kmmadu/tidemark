@@ -3,11 +3,16 @@ QWizard for planning and applying a restore.
 
 Pages:
   1. Select snapshot
-  2. Plan & risk flags (checkbox per high flag)
+  2. Plan & risk flags (checkbox per high flag, plus one per unresolved
+     unverified attempt)
   3. Options (allow_removals)
   4. Confirm (typed token)
   5. Progress
   6. Result
+
+The plan page refreshes the device's running configuration via a
+``BackupWorker`` before calling ``plan_restore``. Next stays disabled until
+the refresh finishes and the plan is ready. Errors are shown on the page.
 
 The wizard never applies without a matching token and acknowledgements, and
 never saves startup-config without verifying the post-state first
@@ -36,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from tidemark.core.credentials import read_credentials
+from tidemark.core.engine import BackupRunner
 from tidemark.core.models import Device
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.restore import (
@@ -46,6 +52,7 @@ from tidemark.core.restore import (
     plan_restore,
 )
 from tidemark.core.restore_risk_ios import Severity
+from tidemark.gui.workers.backup_worker import BackupWorker
 from tidemark.gui.workers.restore_worker import RestoreWorker
 from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
@@ -92,13 +99,17 @@ class _SnapshotPage(QWizardPage):
 
 class _PlanPage(QWizardPage):
     def __init__(self, db: Database, paths: Paths, device: Device,
-                 plan_holder: dict) -> None:
+                 runner: BackupRunner, plan_holder: dict) -> None:
         super().__init__()
         self._db = db
         self._paths = paths
         self._device = device
+        self._runner = runner
         self._holder = plan_holder
         self._ack: dict[str, QCheckBox] = {}
+        self._unverified_ack: dict[int, QCheckBox] = {}
+        self._refresh_worker: BackupWorker | None = None
+        self._refresh_pending = False
         self.setTitle("Plan & risk flags")
         self.setSubTitle("Review the plan. Tick every high-risk flag to continue.")
 
@@ -111,34 +122,112 @@ class _PlanPage(QWizardPage):
         layout.addWidget(self._details)
         layout.addLayout(self._checks_container)
 
-    def rebuild(self) -> None:
+    def _clear_checks(self) -> None:
         while self._checks_container.count():
             item = self._checks_container.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
         self._ack.clear()
+        self._unverified_ack.clear()
 
-        if "plan" in self._holder:
-            plan = self._holder["plan"]
-            self._details.setPlainText(_render_plan(plan))
-            for flag in plan.risk_flags:
-                if flag.severity is Severity.HIGH:
-                    cb = QCheckBox(f"{flag.code}: {flag.message}")
-                    cb.stateChanged.connect(lambda _state: self.completeChanged.emit())
-                    self._checks_container.addWidget(cb)
-                    self._ack[flag.code] = cb
-        else:
-            self._details.setPlainText(self._holder.get("error", ""))
+    def start_refresh(self) -> None:
+        """Refresh the running config, then build the plan."""
+        self._clear_checks()
+        self._holder.pop("plan", None)
+        self._refresh_pending = True
+        self._details.setPlainText("Refreshing current configuration…")
+        self.completeChanged.emit()
+
+        worker = BackupWorker(self._runner, self._device)
+        worker.finished_one.connect(self._on_refresh_finished)
+        worker.failed.connect(self._on_refresh_failed)
+        worker.done.connect(self._on_refresh_done)
+        self._refresh_worker = worker
+        worker.run_one()
+
+    def _on_refresh_finished(self, result) -> None:  # noqa: ANN001
+        text = getattr(result, "normalised_text", None)
+        if not text:
+            self._show_error(
+                "refresh produced no configuration; take a backup first"
+            )
+            return
+
+        snap_id = self._holder.get("_snap_id")
+        if snap_id is None:
+            self._show_error("no snapshot selected")
+            return
+
+        profiles = ProfileRegistry(
+            user_profiles_dir=self._paths.user_profiles_dir)
+        profile = profiles.get(self._device.profile_id)
+        allow_removals = bool(self._holder.get("allow_removals", False))
+        config_repo = ConfigRepo(self._paths.configs_git_dir)
+        try:
+            plan = plan_restore(
+                self._device, profile, snap_id, self._db, config_repo,
+                current_text=text,
+                allow_removals=allow_removals,
+            )
+        except (RestoreModeError, RestoreError, RestoreConfirmationError,
+                SnapshotIntegrityError) as exc:
+            self._show_error(str(exc))
+            return
+        self._holder["plan"] = plan
+        self._holder["token"] = plan.confirm_token
+        self._rebuild_checks(plan)
+
+    def _on_refresh_failed(self, message: str) -> None:
+        self._show_error(f"refresh failed: {message}")
+
+    def _on_refresh_done(self) -> None:
+        self._refresh_pending = False
+        self._refresh_worker = None
+        self.completeChanged.emit()
+
+    def _show_error(self, message: str) -> None:
+        self._clear_checks()
+        self._details.setPlainText(f"Error: {message}")
+        self.completeChanged.emit()
+
+    def _rebuild_checks(self, plan) -> None:  # noqa: ANN001
+        self._clear_checks()
+        self._details.setPlainText(_render_plan(plan))
+        for flag in plan.risk_flags:
+            if flag.severity is Severity.HIGH:
+                cb = QCheckBox(f"{flag.code}: {flag.message}")
+                cb.stateChanged.connect(lambda _state: self.completeChanged.emit())
+                self._checks_container.addWidget(cb)
+                self._ack[flag.code] = cb
+
+        unresolved = RestoreAttemptsRepo(
+            self._db
+        ).unresolved_unverified_for_device(self._device.id or 0)
+        for a in unresolved:
+            cb = QCheckBox(
+                f"I have inspected {self._device.name} after unverified "
+                f"attempt #{a.id} ({a.started_at_utc.isoformat()})"
+            )
+            cb.stateChanged.connect(lambda _state: self.completeChanged.emit())
+            self._checks_container.addWidget(cb)
+            self._unverified_ack[a.id] = cb
         self.completeChanged.emit()
 
     def isComplete(self) -> bool:  # noqa: N802 - Qt override
+        if self._refresh_pending:
+            return False
         if "plan" not in self._holder:
             return False
-        return all(cb.isChecked() for cb in self._ack.values())
+        if not all(cb.isChecked() for cb in self._ack.values()):
+            return False
+        return all(cb.isChecked() for cb in self._unverified_ack.values())
 
     def acknowledged(self) -> list[str]:
         return [code for code, cb in self._ack.items() if cb.isChecked()]
+
+    def acknowledged_unverified_ids(self) -> list[int]:
+        return [aid for aid, cb in self._unverified_ack.items() if cb.isChecked()]
 
 
 # ── Page: options ──────────────────────────────────────────────────────────
@@ -227,11 +316,12 @@ def _render_plan(plan) -> str:  # noqa: ANN001 - RestorePlan without import cycl
 
 class RestoreWizard(QWizard):
     def __init__(self, db: Database, paths: Paths, device: Device,
-                 parent=None) -> None:
+                 runner: BackupRunner, parent=None) -> None:
         super().__init__(parent)
         self._db = db
         self._paths = paths
         self._device = device
+        self._runner = runner
         self._holder: dict = {}
         self._restore_worker: RestoreWorker | None = None
         self._restore_running: bool = False
@@ -241,7 +331,7 @@ class RestoreWizard(QWizard):
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
 
         self._snapshot_page = _SnapshotPage(db, device)
-        self._plan_page = _PlanPage(db, paths, device, self._holder)
+        self._plan_page = _PlanPage(db, paths, device, runner, self._holder)
         self._options_page = _OptionsPage(self._holder)
         self._confirm_page = _ConfirmPage(self._holder)
 
@@ -265,7 +355,6 @@ class RestoreWizard(QWizard):
 
         self.currentIdChanged.connect(self._on_page_changed)
 
-    # Prevent closing the wizard mid-apply.
     def reject(self) -> None:  # noqa: D401 - Qt override
         if self._restore_running:
             return
@@ -280,20 +369,27 @@ class RestoreWizard(QWizard):
     def _on_page_changed(self, page_id: int) -> None:
         current = self.page(page_id)
         if current is self._plan_page:
-            self._rebuild_plan_and_token()
-            self._plan_page.rebuild()
+            self._holder["_snap_id"] = self._snapshot_page.selected_snapshot_id()
+            self._plan_page.start_refresh()
         elif current is self._options_page:
-            self._rebuild_plan_and_token()
+            self._rebuild_plan_after_removals_change()
         elif current is self._confirm_page:
-            self._rebuild_plan_and_token()
+            self._rebuild_plan_after_removals_change()
         elif current is self._progress_page:
             self._start_restore()
 
-    def _rebuild_plan_and_token(self) -> None:
-        snap_id = self._snapshot_page.selected_snapshot_id()
+    def _rebuild_plan_after_removals_change(self) -> None:
+        # Re-plan if allow_removals changed since the last refresh. The
+        # caller already refreshed, so we can plan against the cached text.
+        # We keep the last refreshed text on the page so we don't need to
+        # re-fetch.
+        text = self._last_refreshed_text()
+        if text is None:
+            # Shouldn't happen — options/confirm pages are only reachable
+            # after the plan page refreshed successfully.
+            return
+        snap_id = self._holder.get("_snap_id")
         if snap_id is None:
-            self._holder.clear()
-            self._holder["error"] = "No snapshot selected"
             return
         profiles = ProfileRegistry(
             user_profiles_dir=self._paths.user_profiles_dir)
@@ -303,16 +399,22 @@ class RestoreWizard(QWizard):
         try:
             plan = plan_restore(
                 self._device, profile, snap_id, self._db, config_repo,
+                current_text=text,
                 allow_removals=allow_removals,
             )
         except (RestoreModeError, RestoreError, RestoreConfirmationError,
-                SnapshotIntegrityError) as exc:
-            self._holder.clear()
-            self._holder["error"] = str(exc)
+                SnapshotIntegrityError):
             return
         self._holder["plan"] = plan
         self._holder["token"] = plan.confirm_token
         self._confirm_page.set_token(plan.confirm_token)
+
+    def _last_refreshed_text(self) -> str | None:
+        # The plan object carries the normalised current text. Reuse it.
+        plan = self._holder.get("plan")
+        if plan is None:
+            return None
+        return plan.current_text
 
     def _start_restore(self) -> None:
         plan = self._holder.get("plan")
@@ -331,12 +433,15 @@ class RestoreWizard(QWizard):
 
         typed_token = self._confirm_page._typed.text()
         acknowledged = self._plan_page.acknowledged()
+        acknowledged_unverified = self._plan_page.acknowledged_unverified_ids()
         credentials = read_credentials(prompt_device=self._device.name)
         config_repo = ConfigRepo(self._paths.configs_git_dir)
 
         worker = RestoreWorker(
             plan, typed_token, acknowledged, credentials,
             self._db, config_repo,
+            state_dir=self._paths.state_dir,
+            acknowledge_unverified_ids=acknowledged_unverified,
         )
         worker.progress.connect(self._on_worker_progress)
         worker.finished.connect(self._on_worker_finished)
@@ -367,7 +472,6 @@ class RestoreWizard(QWizard):
         self._enable_navigation()
 
     def _disable_navigation(self) -> None:
-        # Hide Back and Cancel on the progress page while running.
         self.setOption(QWizard.WizardOption.NoBackButtonOnLastPage, True)
         back = self.button(QWizard.WizardButton.BackButton)
         cancel = self.button(QWizard.WizardButton.CancelButton)

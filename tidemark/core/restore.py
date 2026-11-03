@@ -7,9 +7,10 @@ Flow:
 
 1. ``plan_restore()`` reads the target snapshot from the git object at its
    ``commit_sha`` and verifies its sha256 against the ``snapshots`` row.
-   Reads the current config from the running-config file in the git repo.
-   Builds ``operations``, ``expected_post_text``, ``risk_flags`` and
-   ``plan_hash``.
+   Takes ``current_text`` from the caller (the caller is responsible for
+   refreshing the running config before planning — see the CLI, wizard and
+   ``apply_restore``). Builds ``operations``, ``expected_post_text``,
+   ``risk_flags`` and ``plan_hash``. Does **not** open SSH.
 
 2. ``apply_restore()`` takes a plan and the token the user typed. It:
    - Refuses if the profile's ``restore`` is ``none`` or ``file_import``.
@@ -34,12 +35,14 @@ The pre-restore snapshot is the safety net: because we do not save until
 verification passes, a device that fails to verify can be reloaded into its
 previous startup-config with no data loss.
 
-M3.1-5b:
-- ``apply_restore`` takes the per-device lock before both the unverified
-  refusal and the ``no_changes`` short-circuit.
-- The unverified-attempt refusal runs before the ``no_changes`` short-circuit:
-  a device with an unresolved unverified attempt must be acknowledged even
-  for a restore that turns out to be a no-op.
+M3.1-5b step 4:
+- ``plan_restore`` no longer reads ``current_text`` from the git backup.
+  The caller passes ``current_text`` after refreshing the device. This
+  closes the "plan built against stale backup" gap: when the plan is made,
+  the caller has just fetched the running config, so the stored current
+  config equals the live one. ``apply_restore``'s existing
+  ``plan_hash`` staleness check still agrees until step 5 replaces it with
+  a live fetch.
 """
 
 from __future__ import annotations
@@ -204,10 +207,23 @@ def plan_restore(
     db: Database,
     config_repo: ConfigRepo,
     *,
+    current_text: str,
     allow_removals: bool = False,
     now: datetime | None = None,
 ) -> RestorePlan:
-    """Compute a restore plan for ``device`` targeting ``target_snapshot_id``."""
+    """Compute a restore plan for ``device`` targeting ``target_snapshot_id``.
+
+    ``current_text`` is the device's running configuration, fetched by the
+    caller immediately before this call. Pass the exact text the caller
+    obtained (typically ``backup_and_persist(...).normalised_text``). An
+    empty or ``None`` value is refused: a plan without a current config
+    cannot compute a plan hash and cannot be applied.
+    """
+    if not current_text:
+        raise RestoreError(
+            "no current configuration available; take a backup first"
+        )
+
     if profile.restore is RestoreMode.NONE:
         raise RestoreModeError(
             f"profile {profile.id!r} has restore=none; restore is not supported"
@@ -257,9 +273,7 @@ def plan_restore(
         )
 
     target_norm = normalise(target_text, profile.volatile_patterns)
-
-    current_raw = config_repo.current_content(device.name) or ""
-    current_norm = normalise(current_raw, profile.volatile_patterns)
+    current_norm = normalise(current_text, profile.volatile_patterns)
 
     build = plan_operations(
         current_norm.text, target_norm.text, allow_removals=allow_removals,

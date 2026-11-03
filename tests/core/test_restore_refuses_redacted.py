@@ -27,6 +27,8 @@ def _setup(tmp_path: Path):
     db = Database(tmp_path / "t.db")
     migrate(db)
     repo = ConfigRepo(tmp_path / "configs")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
     device = DeviceRepo(db).add(Device(
         name="core", host="10.0.0.1", port=22,
         profile_id="cisco_ios", credential_ref="default",
@@ -38,7 +40,7 @@ def _setup(tmp_path: Path):
                           return_value=FetchResult(text=text)):
             backup_and_persist(
                 device, profile, Credentials("u", "p"),
-                db, repo, state_dir=tmp_path / "state", retries=0,
+                db, repo, state_dir=state_dir, retries=0,
             )
 
     return db, repo, device, profile, run
@@ -51,7 +53,9 @@ def test_refuse_redacted_flag(tmp_path: Path) -> None:
     snap.is_redacted = True
     db.conn.execute("UPDATE snapshots SET is_redacted = 1 WHERE id = ?", (snap.id,))
     with pytest.raises(RestoreModeError, match="stored with redaction"):
-        plan_restore(device, profile, snap.id, db, repo)
+        plan_restore(
+            device, profile, snap.id, db, repo, current_text=CONFIG,
+        )
 
 
 def test_refuse_content_marker(tmp_path: Path) -> None:
@@ -74,7 +78,9 @@ def test_refuse_content_marker(tmp_path: Path) -> None:
     snap2.commit_sha = repo.head_sha()
 
     with pytest.raises(RestoreModeError, match="contains"):
-        plan_restore(device, profile, snap2.id, db, repo)
+        plan_restore(
+            device, profile, snap2.id, db, repo, current_text=CONFIG,
+        )
 
 
 def test_refuse_when_store_raw_false(tmp_path: Path) -> None:
@@ -83,4 +89,6 @@ def test_refuse_when_store_raw_false(tmp_path: Path) -> None:
     SettingsRepo(db).set("store_raw", "false")
     snap = SnapshotRepo(db).list_for_device(device.id)[0]
     with pytest.raises(RestoreModeError, match="store_raw=false"):
-        plan_restore(device, profile, snap.id, db, repo)
+        plan_restore(
+            device, profile, snap.id, db, repo, current_text=CONFIG,
+        )

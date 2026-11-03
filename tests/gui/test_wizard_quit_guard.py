@@ -14,6 +14,7 @@ from PySide6.QtGui import QCloseEvent
 from tidemark.core import engine as engine_mod
 from tidemark.core.credentials import Credentials
 from tidemark.core.driver import FetchResult
+from tidemark.core.engine import DirectBackupRunner
 from tidemark.core.models import Device
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.gui.wizard.restore_wizard import RestoreWizard
@@ -47,7 +48,10 @@ def _wizard(tmp_path: Path) -> RestoreWizard:
             )
     paths = Paths(config_dir=tmp_path, data_dir=tmp_path, state_dir=tmp_path)
     paths.ensure_dirs()
-    return RestoreWizard(db, paths, device)
+    runner = DirectBackupRunner(
+        [device], ProfileRegistry(), Credentials("u", "p"),
+    )
+    return RestoreWizard(db, paths, device, runner)
 
 
 def test_reject_is_noop_while_running(tmp_path: Path, qapp) -> None:

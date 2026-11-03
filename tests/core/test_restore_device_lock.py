@@ -42,7 +42,9 @@ def test_apply_refuses_when_device_locked(tmp_path: Path) -> None:
                 db, repo, state_dir=state, retries=0,
             )
     snap = SnapshotRepo(db).list_for_device(device.id)[-1]
-    plan = plan_restore(device, profile, snap.id, db, repo)
+    plan = plan_restore(
+        device, profile, snap.id, db, repo, current_text=CONFIG2,
+    )
 
     with device_lock(state, "core"):
         with pytest.raises(DeviceLockedError):

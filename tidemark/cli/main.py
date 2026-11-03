@@ -17,21 +17,25 @@ Commands
   tidemark restore-plan DEVICE [--snapshot ID] [--allow-removals]
   tidemark restore-apply DEVICE --plan-hash HASH --confirm TOKEN
                          [--ack CODE ...] [--allow-removals]
+                         [--acknowledge-unverified ID ...]
+  tidemark restore resolve ATTEMPT_ID --note TEXT
   tidemark --version
 
 Exit codes
 ──────────
   0 success, 1 runtime error, 2 usage error.
 
-Credentials for backups
-───────────────────────
-M2b still accepts TIDEMARK_USER / TIDEMARK_PASS for ``backup`` (kept from
-M1) and, going forward, the credential store. ``tidemark credentials``
-manages stored credentials (keyring or encrypted file).
+Credentials
+───────────
+Read from TIDEMARK_USER / TIDEMARK_PASS in the environment, or prompted via
+getpass. ``restore-plan`` and ``restore-apply`` refresh the running config
+before planning (backup_and_persist), so they need credentials just like
+``backup``.
 
-The restore commands are gated by ``ALLOW_RESTORE=true`` until M3's GUI
-removes the gate. Only ``restore-apply`` is gated; ``restore-plan`` is
-read-only and always works.
+The restore commands are gated by ``ALLOW_RESTORE=true``. Only
+``restore-apply`` is gated; ``restore-plan`` is read-only and always works
+(it also refreshes the config first, so it needs credentials and a reachable
+device).
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ from tidemark.core.restore import (
     RestoreModeError,
     RestorePlanStaleError,
     SnapshotIntegrityError,
+    UnverifiedAttemptError,
     apply_restore,
     plan_restore,
 )
@@ -70,6 +75,7 @@ from tidemark.store.credentials import (
 from tidemark.store.db import Database, migrate
 from tidemark.store.git_repo import ConfigRepo
 from tidemark.store.importer import ImportError_, import_legacy_yaml
+from tidemark.store.locks import DeviceLockedError
 from tidemark.store.paths import Paths, default_paths
 from tidemark.store.repositories import (
     DeviceRepo,
@@ -240,8 +246,13 @@ def cmd_backup(args: argparse.Namespace) -> int:
             try:
                 result = backup_and_persist(
                     device, profiles.get(device.profile_id),
-                    credentials, ctx.db, config_repo, retries=1,
+                    credentials, ctx.db, config_repo,
+                    state_dir=paths.state_dir, retries=1,
                 )
+            except DeviceLockedError as exc:
+                counts["FAILED"] += 1
+                print(f"[BUSY]       {device.name:<24}{redact(str(exc))}")
+                continue
             except Exception as exc:  # noqa: BLE001
                 counts["FAILED"] += 1
                 print(f"[FAILED]     {device.name:<24}{redact(str(exc))}")
@@ -327,7 +338,6 @@ def cmd_diff(args: argparse.Namespace) -> int:
             config_repo = ConfigRepo(paths.configs_git_dir)
             old = (config_repo.current_content(device.name) or "").rstrip("\n")
             new = old
-            # Prefer reading the target content from git at its commit.
             if getattr(to_snap, "commit_sha", None):
                 new = config_repo.read_at(to_snap.commit_sha, f"{device.name}/running.cfg").rstrip("\n")
             if getattr(from_snap, "commit_sha", None):
@@ -421,7 +431,6 @@ def cmd_credentials_migrate_k2f(_args: argparse.Namespace) -> int:
         if not usable:
             _warn(f"keyring is not usable in this process ({reason})")
             return 1
-        from tidemark.store.credentials import KeyringStore
         src = KeyringStore()
         dst = EncryptedFileStore(
             paths.config_dir / "credentials.enc",
@@ -503,16 +512,10 @@ def cmd_credentials_change_passphrase(_args: argparse.Namespace) -> int:
 
 
 def _list_keyring_refs(backend) -> list[str]:  # noqa: ANN001
-    """Best-effort discovery of tidemark refs in the keyring.
-
-    keyring's public API does not expose enumeration, so this scans
-    ``devices`` and ``snapshots`` tables' known credential refs plus
-    ``"default"``.
-    """
     return ["default"]
 
 
-# ── Commands: restore-plan / restore-apply ────────────────────────────────
+# ── Commands: restore-plan / restore-apply / restore resolve ─────────────
 
 def _print_plan(plan) -> None:  # noqa: ANN001
     print(f"device       : {plan.device.name}")
@@ -545,6 +548,36 @@ def _print_plan(plan) -> None:  # noqa: ANN001
               f"{op.interface or '-'} :: {op.line or '-'}")
 
 
+def _refresh_current_config(
+    device: Device,
+    ctx: _Context,
+    profiles: ProfileRegistry,
+    config_repo: ConfigRepo,
+) -> str:
+    """Refresh the device's running config before planning.
+
+    Returns the normalised text of the current config. Raises
+    ``RestoreError`` if the refresh fails or produces nothing.
+    """
+    credentials = read_credentials(prompt_device=device.name)
+    try:
+        result = backup_and_persist(
+            device, profiles.get(device.profile_id),
+            credentials, ctx.db, config_repo,
+            state_dir=ctx.paths.state_dir, retries=1,
+        )
+    except DeviceLockedError as exc:
+        raise RestoreError(
+            f"device {device.name!r} is busy: {exc}"
+        ) from exc
+    if result.normalised_text is None:
+        raise RestoreError(
+            f"could not refresh {device.name!r}: "
+            f"{result.error or 'unknown error'}"
+        )
+    return result.normalised_text
+
+
 def cmd_restore_plan(args: argparse.Namespace) -> int:
     paths = default_paths()
     paths.ensure_dirs()
@@ -568,9 +601,20 @@ def cmd_restore_plan(args: argparse.Namespace) -> int:
             snap_id = latest.id or 0
 
         config_repo = ConfigRepo(paths.configs_git_dir)
+
+        print(f"refreshing {device.name}…", file=sys.stderr)
+        try:
+            current_text = _refresh_current_config(
+                device, ctx, profiles, config_repo,
+            )
+        except RestoreError as exc:
+            _warn(str(exc))
+            return 1
+
         try:
             plan = plan_restore(
                 device, profile, snap_id, ctx.db, config_repo,
+                current_text=current_text,
                 allow_removals=args.allow_removals,
             )
         except (RestoreModeError, RestoreError, SnapshotIntegrityError,
@@ -614,9 +658,20 @@ def cmd_restore_apply(args: argparse.Namespace) -> int:
             snap_id = latest.id or 0
 
         config_repo = ConfigRepo(paths.configs_git_dir)
+
+        print(f"refreshing {device.name}…", file=sys.stderr)
+        try:
+            current_text = _refresh_current_config(
+                device, ctx, profiles, config_repo,
+            )
+        except RestoreError as exc:
+            _warn(str(exc))
+            return 1
+
         try:
             plan = plan_restore(
                 device, profile, snap_id, ctx.db, config_repo,
+                current_text=current_text,
                 allow_removals=args.allow_removals,
             )
         except (RestoreModeError, RestoreError, SnapshotIntegrityError,
@@ -635,12 +690,20 @@ def cmd_restore_apply(args: argparse.Namespace) -> int:
             outcome = apply_restore(
                 plan, args.confirm, args.ack or [], credentials,
                 ctx.db, config_repo,
+                state_dir=paths.state_dir,
+                acknowledge_unverified_ids=args.acknowledge_unverified,
                 on_progress=lambda msg: print(f"… {msg}"),
             )
+        except UnverifiedAttemptError as exc:
+            _warn(str(exc))
+            return 1
         except RestoreConfirmationError as exc:
             _warn(str(exc))
             return 1
         except RestorePlanStaleError as exc:
+            _warn(str(exc))
+            return 1
+        except DeviceLockedError as exc:
             _warn(str(exc))
             return 1
         except RestoreError as exc:
@@ -648,6 +711,37 @@ def cmd_restore_apply(args: argparse.Namespace) -> int:
             return 1
         print(f"restore finished: {outcome.value}")
         return 0 if outcome is AttemptOutcome.SUCCESS else 1
+    finally:
+        ctx.close()
+
+
+def cmd_restore_resolve(args: argparse.Namespace) -> int:
+    import getpass
+
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        repo = RestoreAttemptsRepo(ctx.db)
+        attempt = repo.get_by_id(args.attempt_id)
+        if attempt is None:
+            _warn(f"restore attempt {args.attempt_id} not found")
+            return 1
+        if attempt.outcome is not AttemptOutcome.UNVERIFIED:
+            _warn(
+                f"restore attempt {args.attempt_id} has outcome "
+                f"{attempt.outcome.value!r}; only 'unverified' can be resolved"
+            )
+            return 1
+        if not args.note.strip():
+            _warn("--note is required and must be non-empty")
+            return 1
+        resolved = repo.resolve(args.attempt_id, args.note, getpass.getuser())
+        print(
+            f"resolved attempt {args.attempt_id} as attempt {resolved.id}; "
+            f"note: {resolved.notes}"
+        )
+        return 0
     finally:
         ctx.close()
 
@@ -713,20 +807,38 @@ def _build_parser() -> argparse.ArgumentParser:
     c_sub.add_parser("change-passphrase").set_defaults(
         func=cmd_credentials_change_passphrase)
 
-    p_rp = sub.add_parser("restore-plan", help="Compute a restore plan (read-only).")
+    p_rp = sub.add_parser("restore-plan", help="Refresh and compute a restore plan.")
     p_rp.add_argument("device")
     p_rp.add_argument("--snapshot", type=int)
     p_rp.add_argument("--allow-removals", action="store_true")
     p_rp.set_defaults(func=cmd_restore_plan)
 
-    p_ra = sub.add_parser("restore-apply", help="Apply a restore plan (gated by ALLOW_RESTORE).")
+    p_ra = sub.add_parser("restore-apply", help="Refresh, plan, and apply (gated by ALLOW_RESTORE).")
     p_ra.add_argument("device")
     p_ra.add_argument("--snapshot", type=int)
     p_ra.add_argument("--plan-hash", required=True)
     p_ra.add_argument("--confirm", required=True)
     p_ra.add_argument("--ack", action="append", default=[])
     p_ra.add_argument("--allow-removals", action="store_true")
+    p_ra.add_argument(
+        "--acknowledge-unverified", action="append", type=int, default=[],
+    )
     p_ra.set_defaults(func=cmd_restore_apply)
+
+    p_rr = sub.add_parser(
+        "restore", help="Resolve or inspect a restore attempt."
+    )
+    rr_sub = p_rr.add_subparsers(dest="restore_command", required=True, metavar="SUB")
+    p_resolve = rr_sub.add_parser(
+        "resolve",
+        help="Acknowledge an unverified restore after inspecting the device.",
+    )
+    p_resolve.add_argument("attempt_id", type=int)
+    p_resolve.add_argument(
+        "--note", required=True,
+        help="What did you check on the device?",
+    )
+    p_resolve.set_defaults(func=cmd_restore_resolve)
 
     return parser
 
