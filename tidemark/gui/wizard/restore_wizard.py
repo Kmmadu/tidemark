@@ -379,14 +379,8 @@ class RestoreWizard(QWizard):
             self._start_restore()
 
     def _rebuild_plan_after_removals_change(self) -> None:
-        # Re-plan if allow_removals changed since the last refresh. The
-        # caller already refreshed, so we can plan against the cached text.
-        # We keep the last refreshed text on the page so we don't need to
-        # re-fetch.
         text = self._last_refreshed_text()
         if text is None:
-            # Shouldn't happen — options/confirm pages are only reachable
-            # after the plan page refreshed successfully.
             return
         snap_id = self._holder.get("_snap_id")
         if snap_id is None:
@@ -410,7 +404,6 @@ class RestoreWizard(QWizard):
         self._confirm_page.set_token(plan.confirm_token)
 
     def _last_refreshed_text(self) -> str | None:
-        # The plan object carries the normalised current text. Reuse it.
         plan = self._holder.get("plan")
         if plan is None:
             return None
@@ -461,10 +454,27 @@ class RestoreWizard(QWizard):
         self._result_label.setText(f"Restore finished: {outcome.value}")
 
     def _on_worker_failed(self, message: str) -> None:
-        self._result_label.setText(
-            f"Restore ended: {message}. If the device is unreachable, reload "
-            f"it to roll back to the pre-restore startup-config."
-        )
+        # The worker emits str(exc). We can't inspect the type here, so
+        # classify by message prefix — but only for the two exceptions we
+        # want to give a specific hint for. Everything else uses the
+        # generic message.
+        if "could not fetch live configuration" in message:
+            self._result_label.setText(
+                f"Restore could not read {self._device.name}'s running "
+                f"configuration: {message}. Check connectivity and the "
+                f"credentials, then retry. Nothing was sent to the device."
+            )
+        elif "device rejected command" in message:
+            self._result_label.setText(
+                f"Restore stopped: the device rejected a command. {message}. "
+                f"The device may be in a partial state — inspect it and, if "
+                f"needed, use `tidemark restore resolve <attempt_id>`."
+            )
+        else:
+            self._result_label.setText(
+                f"Restore ended: {message}. If the device is unreachable, "
+                f"reload it to roll back to the pre-restore startup-config."
+            )
 
     def _on_worker_done(self) -> None:
         self._restore_running = False

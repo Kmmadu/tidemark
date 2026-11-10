@@ -52,6 +52,8 @@ from tidemark.core.models import Device, RunStatus
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.redact import redact
 from tidemark.core.restore import (
+    CommandRejectedError,
+    FailedLiveFetchError,
     RestoreConfirmationError,
     RestoreError,
     RestoreModeError,
@@ -617,6 +619,12 @@ def cmd_restore_plan(args: argparse.Namespace) -> int:
                 current_text=current_text,
                 allow_removals=args.allow_removals,
             )
+        except FailedLiveFetchError as exc:
+            _warn(
+                f"could not read {device.name}'s running configuration: {exc}. "
+                f"Check connectivity and the backup credentials, then retry."
+            )
+            return 1
         except (RestoreModeError, RestoreError, SnapshotIntegrityError,
                 RestoreConfirmationError) as exc:
             _warn(str(exc))
@@ -674,6 +682,12 @@ def cmd_restore_apply(args: argparse.Namespace) -> int:
                 current_text=current_text,
                 allow_removals=args.allow_removals,
             )
+        except FailedLiveFetchError as exc:
+            _warn(
+                f"could not read {device.name}'s running configuration: {exc}. "
+                f"Check connectivity and the backup credentials, then retry."
+            )
+            return 1
         except (RestoreModeError, RestoreError, SnapshotIntegrityError,
                 RestoreConfirmationError) as exc:
             _warn(str(exc))
@@ -694,6 +708,19 @@ def cmd_restore_apply(args: argparse.Namespace) -> int:
                 acknowledge_unverified_ids=args.acknowledge_unverified,
                 on_progress=lambda msg: print(f"… {msg}"),
             )
+        except FailedLiveFetchError as exc:
+            _warn(
+                f"could not read {device.name}'s running configuration: {exc}. "
+                f"Check connectivity and the backup credentials, then retry."
+            )
+            return 1
+        except CommandRejectedError as exc:
+            _warn(
+                f"the device rejected a command during apply: {exc}. "
+                f"The device may be in a partial state; inspect it and, if "
+                f"needed, use `tidemark restore resolve <attempt_id>`."
+            )
+            return 1
         except UnverifiedAttemptError as exc:
             _warn(str(exc))
             return 1
