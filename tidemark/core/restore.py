@@ -19,30 +19,41 @@ Flow:
    - Takes the per-device lock (M3.1-5b). Fails fast if already held.
    - Refuses if the device has an unresolved unverified attempt (M3.1-5),
      **before** the ``no_changes`` short-circuit.
-   - Refuses if ``plan_hash`` does not match the current state (recompute).
    - Refuses if the typed token does not equal ``plan.confirm_token``.
    - Refuses if the list of acknowledged high-risk flag codes does not
      equal ``plan.high_risk_codes``.
+   - Fetches the live running config (M3.1-5b step 5). If this fails, no
+     device state has been touched; the attempt is ``FAILED``.
+   - Refuses if ``plan_hash`` does not match the live current state.
    - Writes a ``pending`` row to ``restore_attempts``.
-   - Captures a pre-restore snapshot (via ``ConfigRepo.store_pre_restore``).
-   - Sends the commands to the device (open SSH).
+   - Captures a pre-restore snapshot (via ``ConfigRepo.store_pre_restore``,
+     using the second live fetch, so the snapshot is the actual device
+     state at the moment before commands are sent).
+   - Sends the commands to the device. After each command, checks for
+     ``invalid_patterns`` in the output; a rejected command stops the loop
+     and the attempt becomes ``UNVERIFIED``.
    - Re-fetches the config, normalises it, and compares against
      ``expected_post_text``. **Only then** saves (``write memory``).
-   - Records the outcome: ``success``, ``failed`` or ``unverified``.
+   - Records the outcome:
+       * ``FAILED``     — live fetch, staleness, or pre-restore snapshot
+                          failed. Nothing was sent to the device.
+       * ``UNVERIFIED`` — a command was sent and something went wrong
+                          after that. The device state is uncertain.
+       * ``SUCCESS``    — verified and saved.
    - Never retries automatically after a partial restore.
 
 The pre-restore snapshot is the safety net: because we do not save until
 verification passes, a device that fails to verify can be reloaded into its
 previous startup-config with no data loss.
 
-M3.1-5b step 4:
-- ``plan_restore`` no longer reads ``current_text`` from the git backup.
-  The caller passes ``current_text`` after refreshing the device. This
-  closes the "plan built against stale backup" gap: when the plan is made,
-  the caller has just fetched the running config, so the stored current
-  config equals the live one. ``apply_restore``'s existing
-  ``plan_hash`` staleness check still agrees until step 5 replaces it with
-  a live fetch.
+M3.1-5b step 5:
+- ``apply_restore`` fetches live from the device for both the staleness
+  check and the pre-restore snapshot. This closes the "pre-restore snapshot
+  uses the stored backup instead of a live fetch" gap.
+- Phase-based outcomes: connect / live-fetch / pre-snapshot failures are
+  ``FAILED`` (nothing sent); post-send failures are ``UNVERIFIED``.
+- Per-command error detection: a rejected command stops the loop and marks
+  the attempt ``UNVERIFIED``.
 """
 
 from __future__ import annotations
@@ -57,6 +68,7 @@ from pathlib import Path
 from netmiko import ConnectHandler
 
 from tidemark.core.credentials import Credentials
+from tidemark.core.driver import Driver, DriverError
 from tidemark.core.models import Device, RestoreMode, Snapshot, VendorProfile
 from tidemark.core.normalise import normalise
 from tidemark.core.redact import REDACTED_MARKER, contains_redaction_marker
@@ -114,6 +126,14 @@ class PreRestoreSnapshotError(RestoreError):
 
 class UnverifiedAttemptError(RestoreError):
     """Raised when a device has an unresolved unverified restore attempt."""
+
+
+class FailedLiveFetchError(RestoreError):
+    """Raised when the live fetch fails before any device write has occurred."""
+
+
+class CommandRejectedError(RestoreError):
+    """Raised when a command sent to the device returned an error marker."""
 
 
 # ── Data classes ────────────────────────────────────────────────────────────
@@ -340,6 +360,15 @@ def plan_restore(
 
 # ── Apply ──────────────────────────────────────────────────────────────────
 
+def _check_invalid_pattern(text: str, patterns: list[str]) -> str | None:
+    """Return the first invalid pattern that matches ``text``, or ``None``."""
+    import re
+    for pattern in patterns:
+        if re.search(pattern, text):
+            return pattern
+    return None
+
+
 def apply_restore(
     plan: RestorePlan,
     typed_token: str,
@@ -397,15 +426,22 @@ def apply_restore(
             _notify("no changes to apply")
             return AttemptOutcome.SUCCESS
 
-        # 2b. Staleness check — recompute plan_hash from current state.
-        current_now = normalise(
-            config_repo.current_content(plan.device.name) or "",
-            plan.profile.volatile_patterns,
-        )
+        # 2b. Live fetch #1 — for the staleness check. A failure here has
+        # not touched the device; there is no attempt row yet.
+        _notify("fetching live configuration")
+        driver = Driver(plan.device, plan.profile, credentials)
+        try:
+            live_result = driver.fetch_live()
+        except DriverError as exc:
+            raise FailedLiveFetchError(
+                f"could not fetch live configuration: {exc}"
+            ) from exc
+        live_norm = normalise(live_result.text, plan.profile.volatile_patterns)
+
         recomputed = _compute_plan_hash(
             plan.device.id or 0,
             plan.target_snapshot.id or 0,
-            current_now.sha256,
+            live_norm.sha256,
             plan.target_sha256,
             [f.code for f in plan.risk_flags],
         )
@@ -415,7 +451,10 @@ def apply_restore(
                 "re-run restore-plan"
             )
 
-        # 3. Pre-restore snapshot FIRST. Refuse to touch the device if it fails.
+        # 3. Pre-restore snapshot FIRST. Take the attempt row, then the
+        # live fetch #2, then write the pre-restore snapshot, then send
+        # commands. From this point forward, the attempt is in the audit
+        # table and must be finished on every exit path.
         attempt_repo = RestoreAttemptsRepo(db)
         import getpass
         attempt = attempt_repo.begin(
@@ -425,11 +464,23 @@ def apply_restore(
             plan.plan_hash,
         )
 
+        _notify("fetching live configuration for pre-restore snapshot")
+        try:
+            pre_result = driver.fetch_live()
+        except DriverError as exc:
+            attempt_repo.finish(attempt.id or 0, AttemptOutcome.FAILED,
+                                notes=f"live fetch for pre-restore failed: {exc}")
+            raise FailedLiveFetchError(
+                f"could not fetch live configuration for pre-restore "
+                f"snapshot: {exc}"
+            ) from exc
+        pre_norm = normalise(pre_result.text, plan.profile.volatile_patterns)
+
         try:
             _notify("writing pre-restore snapshot")
-            pre_sha = current_now.sha256
             config_repo.store_pre_restore(
-                plan.device.name, current_now.text, pre_sha, datetime.now(UTC),
+                plan.device.name, pre_norm.text, pre_norm.sha256,
+                datetime.now(UTC),
             )
         except Exception as exc:  # noqa: BLE001
             attempt_repo.finish(attempt.id or 0, AttemptOutcome.FAILED,
@@ -457,22 +508,56 @@ def apply_restore(
             conn = ConnectHandler(**kwargs)
             if plan.profile.requires_enable:
                 conn.enable()
-
-            _notify("sending commands")
-            conn.send_command("configure terminal", expect_string=r"#")
-            for cmd in commands:
-                conn.send_command(cmd, expect_string=r"[#>]", read_timeout=30)
-            conn.send_command("end", expect_string=r"#")
         except Exception as exc:  # noqa: BLE001
             if conn is not None:
                 try:
                     conn.disconnect()
                 except Exception:
                     pass
+            # Connect/enable failures are FAILED: no command was sent.
+            attempt_repo.finish(attempt.id or 0, AttemptOutcome.FAILED,
+                                notes=f"connect failed: {exc}")
+            raise RestoreError(f"failed to connect: {exc}") from exc
+
+        # 4. Send commands. After every send_command, check the returned
+        # text for invalid patterns. A rejected command stops the loop:
+        # the device is in an unknown state from that point forward, so
+        # subsequent commands must not be sent.
+        try:
+            _notify("sending commands")
+            conn.send_command("configure terminal", expect_string=r"#")
+            for cmd in commands:
+                out = conn.send_command(cmd, expect_string=r"[#>]", read_timeout=30)
+                rejected = _check_invalid_pattern(
+                    out or "", plan.profile.invalid_patterns,
+                )
+                if rejected is not None:
+                    raise CommandRejectedError(
+                        f"device rejected command {cmd!r} "
+                        f"(matched pattern {rejected!r})"
+                    )
+            conn.send_command("end", expect_string=r"#")
+        except CommandRejectedError as exc:
+            if conn is not None:
+                try:
+                    conn.disconnect()
+                except Exception:
+                    pass
+            attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
+                                notes=str(exc))
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if conn is not None:
+                try:
+                    conn.disconnect()
+                except Exception:
+                    pass
+            # A non-rejection error mid-loop: unknown device state.
             attempt_repo.finish(attempt.id or 0, AttemptOutcome.UNVERIFIED,
                                 notes=f"command send failed: {exc}")
             raise RestoreError(f"failed to send commands: {exc}") from exc
 
+        # 5. Re-fetch and verify BEFORE saving.
         try:
             _notify("verifying")
             refetched = conn.send_command("show running-config", read_timeout=60)

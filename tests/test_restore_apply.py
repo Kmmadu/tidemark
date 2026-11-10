@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -89,13 +88,16 @@ def test_apply_refuses_on_stale(tmp_path: Path) -> None:
     db, repo, device, profile, state_dir = _setup(tmp_path)
     plan = _plan_with_operations(db, repo, device, profile)
 
-    repo.store_normal("core", "hostname totally-different\n", datetime.now(UTC))
-
-    with pytest.raises(RestorePlanStaleError):
-        apply_restore(
-            plan, plan.confirm_token, plan.high_risk_codes,
-            Credentials("u", "p"), db, repo, state_dir=state_dir,
-        )
+    # Live fetch returns a different config from what the plan was built
+    # against → recomputed plan_hash won't match → RestorePlanStaleError.
+    with patch("tidemark.core.driver.Driver.fetch_live",
+               return_value=FetchResult(text="hostname totally-different\n")), \
+         patch("tidemark.core.restore.ConnectHandler"):
+        with pytest.raises(RestorePlanStaleError):
+            apply_restore(
+                plan, plan.confirm_token, plan.high_risk_codes,
+                Credentials("u", "p"), db, repo, state_dir=state_dir,
+            )
 
 
 def test_apply_verify_before_save(tmp_path: Path) -> None:
@@ -111,7 +113,11 @@ def test_apply_verify_before_save(tmp_path: Path) -> None:
 
     fake.send_command.side_effect = _send
 
-    with patch("tidemark.core.restore.ConnectHandler", return_value=fake):
+    # Patch both: fetch_live for the two live reads at the top of
+    # apply_restore, and ConnectHandler for the command loop.
+    with patch("tidemark.core.driver.Driver.fetch_live",
+               return_value=FetchResult(text=CONFIG3)), \
+         patch("tidemark.core.restore.ConnectHandler", return_value=fake):
         outcome = apply_restore(
             plan, plan.confirm_token, plan.high_risk_codes,
             Credentials("u", "p"), db, repo, state_dir=state_dir,
