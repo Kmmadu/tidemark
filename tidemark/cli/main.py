@@ -13,7 +13,7 @@ Commands
   tidemark import-yaml PATH
   tidemark credentials status | set-backend {keyring|file}
             | migrate-keyring-to-file | migrate-file-to-keyring
-            | change-passphrase
+            | change-passphrase | reindex
   tidemark restore-plan DEVICE [--snapshot ID] [--allow-removals]
   tidemark restore-apply DEVICE --plan-hash HASH --confirm TOKEN
                          [--ack CODE ...] [--allow-removals]
@@ -25,17 +25,14 @@ Exit codes
 ──────────
   0 success, 1 runtime error, 2 usage error.
 
-Credentials
-───────────
-Read from TIDEMARK_USER / TIDEMARK_PASS in the environment, or prompted via
-getpass. ``restore-plan`` and ``restore-apply`` refresh the running config
-before planning (backup_and_persist), so they need credentials just like
-``backup``.
-
-The restore commands are gated by ``ALLOW_RESTORE=true``. Only
-``restore-apply`` is gated; ``restore-plan`` is read-only and always works
-(it also refreshes the config first, so it needs credentials and a reachable
-device).
+M3.1-4 A2:
+- ``credentials reindex`` calls ``reconcile(store, db)`` to backfill the
+  credential_refs index for credentials saved before the index existed.
+- Migration commands construct ``KeyringStore(db)`` and
+  ``EncryptedFileStore(path, provider, db)`` with the new signatures, and
+  update the index through the store's own set/delete (which respects the
+  backend-mismatch rule: delete on the old backend does not remove the row
+  the new backend's set just wrote).
 """
 
 from __future__ import annotations
@@ -73,6 +70,7 @@ from tidemark.store.credentials import (
     WrongPassphrase,
     passphrase_provider_from_env,
     probe_keyring,
+    reconcile,
 )
 from tidemark.store.db import Database, migrate
 from tidemark.store.git_repo import ConfigRepo
@@ -80,6 +78,7 @@ from tidemark.store.importer import ImportError_, import_legacy_yaml
 from tidemark.store.locks import DeviceLockedError
 from tidemark.store.paths import Paths, default_paths
 from tidemark.store.repositories import (
+    CredentialRefsRepo,
     DeviceRepo,
     RunRepo,
     SettingsRepo,
@@ -433,25 +432,34 @@ def cmd_credentials_migrate_k2f(_args: argparse.Namespace) -> int:
         if not usable:
             _warn(f"keyring is not usable in this process ({reason})")
             return 1
-        src = KeyringStore()
+
+        # Index is the source of ref names. Fallback to the legacy
+        # "default"-only path if the index is empty (a store from before v5).
+        refs = CredentialRefsRepo(ctx.db).list() or ["default"]
+
+        src = KeyringStore(ctx.db)
         dst = EncryptedFileStore(
             paths.config_dir / "credentials.enc",
             passphrase_provider_from_env() or InteractivePassphraseProvider(),
+            ctx.db,
         )
-        import keyring as _keyring
-        backend = _keyring.get_keyring()
-        refs = _list_keyring_refs(backend)
-        if not refs:
-            print("no credential refs found in keyring to migrate")
+        migrated = 0
         for ref in refs:
             try:
                 u, p = src.get(ref)
-                dst.set(ref, u, p)
-                print(f"migrated ref {ref!r}")
             except CredentialNotFound:
                 continue
+            # set(new) then delete(old). delete respects backend match:
+            # the row just written by dst.set has backend='file', so
+            # src.delete won't remove it.
+            dst.set(ref, u, p)
+            src.delete(ref)
+            migrated += 1
+            print(f"migrated ref {ref!r}")
+        if migrated == 0:
+            print("no credential refs found in keyring to migrate")
         factory.set_backend("file")
-        print("backend set to file; keyring entries left in place")
+        print("backend set to file")
         return 0
     finally:
         ctx.close()
@@ -467,14 +475,28 @@ def cmd_credentials_migrate_f2k(_args: argparse.Namespace) -> int:
             _warn("current backend is not file; run 'set-backend file' first")
             return 1
         provider = passphrase_provider_from_env() or InteractivePassphraseProvider()
-        src = EncryptedFileStore(paths.config_dir / "credentials.enc", provider)
-        dst = KeyringStore()
-        payload = src._read_payload()
-        for ref, entry in payload.get("credentials", {}).items():
-            dst.set(ref, entry["username"], entry["password"])
+        src = EncryptedFileStore(paths.config_dir / "credentials.enc", provider, ctx.db)
+        dst = KeyringStore(ctx.db)
+
+        refs = CredentialRefsRepo(ctx.db).list() or ["default"]
+        payload = src._read_payload()  # internal, but the migration is privileged
+        refs_from_file = list(payload.get("credentials", {}).keys())
+        all_refs = sorted(set(refs) | set(refs_from_file))
+
+        migrated = 0
+        for ref in all_refs:
+            try:
+                u, p = src.get(ref)
+            except CredentialNotFound:
+                continue
+            dst.set(ref, u, p)
+            src.delete(ref)
+            migrated += 1
             print(f"migrated ref {ref!r}")
+        if migrated == 0:
+            print("no credential refs found in file store to migrate")
         factory.set_backend("keyring")
-        print("backend set to keyring; file left in place (delete manually if you wish)")
+        print("backend set to keyring")
         return 0
     finally:
         ctx.close()
@@ -498,7 +520,9 @@ def cmd_credentials_change_passphrase(_args: argparse.Namespace) -> int:
             _warn("passphrases do not match")
             return 1
         from tidemark.store.credentials import StaticPassphraseProvider
-        store = EncryptedFileStore(file_path, StaticPassphraseProvider(old))
+        store = EncryptedFileStore(
+            file_path, StaticPassphraseProvider(old), ctx.db,
+        )
         try:
             store.rekey(
                 StaticPassphraseProvider(old),
@@ -513,8 +537,32 @@ def cmd_credentials_change_passphrase(_args: argparse.Namespace) -> int:
         ctx.close()
 
 
-def _list_keyring_refs(backend) -> list[str]:  # noqa: ANN001
-    return ["default"]
+def cmd_credentials_reindex(_args: argparse.Namespace) -> int:
+    """Backfill the credential_refs index.
+
+    Probes `{"default"} ∪ {device.credential_ref}` — the refs the DB says
+    matter — and indexes those that resolve. Cannot read a locked file
+    store; if locked, prints a message pointing at `credentials status`.
+    """
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        try:
+            store = ctx.open_credential_store()
+        except Exception as exc:  # noqa: BLE001
+            _warn(f"could not open credential store: {exc}")
+            return 1
+        indexed = reconcile(store, ctx.db)
+        if not indexed:
+            print("nothing to reindex")
+        else:
+            print(f"indexed {len(indexed)} ref(s):")
+            for ref in indexed:
+                print(f"  - {ref} ({store.kind})")
+        return 0
+    finally:
+        ctx.close()
 
 
 # ── Commands: restore-plan / restore-apply / restore resolve ─────────────
@@ -556,11 +604,7 @@ def _refresh_current_config(
     profiles: ProfileRegistry,
     config_repo: ConfigRepo,
 ) -> str:
-    """Refresh the device's running config before planning.
-
-    Returns the normalised text of the current config. Raises
-    ``RestoreError`` if the refresh fails or produces nothing.
-    """
+    """Refresh the device's running config before planning."""
     credentials = read_credentials(prompt_device=device.name)
     try:
         result = backup_and_persist(
@@ -833,6 +877,7 @@ def _build_parser() -> argparse.ArgumentParser:
         func=cmd_credentials_migrate_f2k)
     c_sub.add_parser("change-passphrase").set_defaults(
         func=cmd_credentials_change_passphrase)
+    c_sub.add_parser("reindex").set_defaults(func=cmd_credentials_reindex)
 
     p_rp = sub.add_parser("restore-plan", help="Refresh and compute a restore plan.")
     p_rp.add_argument("device")

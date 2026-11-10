@@ -24,41 +24,46 @@ def _factory(tmp_path: Path) -> tuple[CredentialStoreFactory, Database]:
 
 
 def test_file_store_roundtrip(tmp_path: Path) -> None:
+    db = Database(tmp_path / "t.db")
+    migrate(db)
     store = EncryptedFileStore(
-        tmp_path / "creds.enc", StaticPassphraseProvider("passphrase")
+        tmp_path / "creds.enc", StaticPassphraseProvider("passphrase"), db,
     )
     store.set("default", "alice", "s3cret")
     assert store.get("default") == ("alice", "s3cret")
     assert oct((tmp_path / "creds.enc").stat().st_mode & 0o777) == "0o600"
+    db.close()
 
 
 def test_file_store_wrong_passphrase(tmp_path: Path) -> None:
+    db = Database(tmp_path / "t.db")
+    migrate(db)
     store = EncryptedFileStore(
-        tmp_path / "creds.enc", StaticPassphraseProvider("correct")
+        tmp_path / "creds.enc", StaticPassphraseProvider("correct"), db,
     )
     store.set("default", "alice", "s3cret")
     wrong = EncryptedFileStore(
-        tmp_path / "creds.enc", StaticPassphraseProvider("wrong")
+        tmp_path / "creds.enc", StaticPassphraseProvider("wrong"), db,
     )
     with pytest.raises(WrongPassphrase):
         wrong.get("default")
+    db.close()
 
 
 def test_file_store_missing_ref(tmp_path: Path) -> None:
+    db = Database(tmp_path / "t.db")
+    migrate(db)
     store = EncryptedFileStore(
-        tmp_path / "creds.enc", StaticPassphraseProvider("p")
+        tmp_path / "creds.enc", StaticPassphraseProvider("p"), db,
     )
     with pytest.raises(CredentialNotFound):
         store.get("nope")
+    db.close()
 
 
 def test_factory_raises_when_keyring_unusable_and_no_passphrase(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Backend unset -> defaults to keyring; if keyring unusable and no
-    passphrase provider, opening must raise rather than silently creating an
-    empty file store. probe_keyring is forced to fail so the test is
-    deterministic regardless of the developer's desktop session."""
     monkeypatch.delenv("TIDEMARK_CREDENTIAL_STORE", raising=False)
     monkeypatch.delenv("TIDEMARK_PASSPHRASE_FILE", raising=False)
     monkeypatch.delenv("TIDEMARK_PASSPHRASE", raising=False)
@@ -75,7 +80,6 @@ def test_factory_raises_when_keyring_unusable_and_no_passphrase(
 def test_factory_no_silent_fallback_from_keyring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Backend=keyring, probe fails -> CredentialStoreUnavailable, setting unchanged, no file created."""
     monkeypatch.delenv("TIDEMARK_CREDENTIAL_STORE", raising=False)
     monkeypatch.setattr(
         "tidemark.store.credentials.probe_keyring",

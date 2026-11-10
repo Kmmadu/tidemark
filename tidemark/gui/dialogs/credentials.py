@@ -1,4 +1,4 @@
-"""Credentials dialog: backend in use, set-backend, change passphrase."""
+"""Credentials dialog: backend in use, set-backend, change passphrase, reindex."""
 
 from __future__ import annotations
 
@@ -15,10 +15,13 @@ from PySide6.QtWidgets import (
 
 from tidemark.store.credentials import (
     CredentialStoreFactory,
+    CredentialStoreUnavailable,
     EncryptedFileStore,
+    InteractivePassphraseProvider,
     StaticPassphraseProvider,
     WrongPassphrase,
     probe_keyring,
+    reconcile,
 )
 from tidemark.store.db import Database
 from tidemark.store.paths import Paths
@@ -30,7 +33,7 @@ class CredentialsDialog(QDialog):
         self._db = db
         self._paths = paths
         self.setWindowTitle("Credentials")
-        self.resize(520, 260)
+        self.resize(560, 320)
 
         factory = CredentialStoreFactory(paths.config_dir, db)
         self._backend = QComboBox()
@@ -46,6 +49,8 @@ class CredentialsDialog(QDialog):
 
         self._save = QPushButton("Save backend")
         self._save.clicked.connect(self._on_save_backend)
+        self._reindex = QPushButton("Reindex credentials")
+        self._reindex.clicked.connect(self._on_reindex)
         self._change_pw = QPushButton("Change file passphrase…")
         self._change_pw.clicked.connect(self._on_change_passphrase)
 
@@ -53,6 +58,7 @@ class CredentialsDialog(QDialog):
         form.addRow("Backend:", self._backend)
         form.addRow(self._status)
         form.addRow(self._save)
+        form.addRow(self._reindex)
         form.addRow(self._change_pw)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -68,6 +74,23 @@ class CredentialsDialog(QDialog):
         factory.set_backend(self._backend.currentText())
         QMessageBox.information(self, "Saved", "Backend preference saved.")
 
+    def _on_reindex(self) -> None:
+        factory = CredentialStoreFactory(self._paths.config_dir, self._db)
+        provider = InteractivePassphraseProvider()
+        try:
+            store = factory.open(passphrase_provider=provider)
+        except CredentialStoreUnavailable as exc:
+            QMessageBox.warning(self, "Credentials unavailable", str(exc))
+            return
+        indexed = reconcile(store, self._db)
+        if not indexed:
+            QMessageBox.information(self, "Reindex", "Nothing to reindex.")
+        else:
+            QMessageBox.information(
+                self, "Reindex",
+                f"Indexed {len(indexed)} ref(s): {', '.join(indexed)}",
+            )
+
     def _on_change_passphrase(self) -> None:
         import getpass
         file_path = self._paths.config_dir / "credentials.enc"
@@ -81,10 +104,16 @@ class CredentialsDialog(QDialog):
         if new1 != new2:
             QMessageBox.warning(self, "Mismatch", "Passphrases do not match.")
             return
-        store = EncryptedFileStore(file_path, StaticPassphraseProvider(old))
+        store = EncryptedFileStore(
+            file_path, StaticPassphraseProvider(old), self._db,
+        )
         try:
-            store.rekey(StaticPassphraseProvider(old), StaticPassphraseProvider(new1))
+            store.rekey(
+                StaticPassphraseProvider(old),
+                StaticPassphraseProvider(new1),
+            )
         except WrongPassphrase:
-            QMessageBox.warning(self, "Wrong passphrase", "Current passphrase is incorrect.")
+            QMessageBox.warning(self, "Wrong passphrase",
+                                "Current passphrase is incorrect.")
             return
         QMessageBox.information(self, "Done", "Passphrase changed.")

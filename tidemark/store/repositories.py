@@ -254,6 +254,48 @@ class SettingsRepo:
         self._db.conn.execute("DELETE FROM settings WHERE key = ?", (key,))
 
 
+class CredentialRefsRepo:
+    """Read/write access to the ``credential_refs`` hint table.
+
+    The table records which credential ref names exist and which backend
+    holds them. It never holds secrets. ``list`` reads it; ``upsert`` and
+    ``remove`` are for the store's own ``set``/``delete`` to call
+    internally. ``backend_of`` is used by ``delete`` to decide whether the
+    caller owns the row it is about to remove (migration safety).
+    """
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    def list(self) -> list[str]:
+        rows = self._db.conn.execute(
+            "SELECT ref FROM credential_refs ORDER BY ref"
+        )
+        return [r["ref"] for r in rows]
+
+    def backend_of(self, ref: str) -> str | None:
+        row = self._db.conn.execute(
+            "SELECT backend FROM credential_refs WHERE ref = ?", (ref,)
+        ).fetchone()
+        return row["backend"] if row else None
+
+    def upsert(self, ref: str, backend: str) -> None:
+        now = _utc_iso(datetime.now(UTC))
+        self._db.conn.execute(
+            """
+            INSERT INTO credential_refs (ref, backend, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(ref) DO UPDATE SET backend = excluded.backend
+            """,
+            (ref, backend, now),
+        )
+
+    def remove(self, ref: str) -> None:
+        self._db.conn.execute(
+            "DELETE FROM credential_refs WHERE ref = ?", (ref,)
+        )
+
+
 def _row_to_device(row) -> Device:  # noqa: ANN001 - sqlite3.Row
     return Device(
         id=int(row["id"]),
