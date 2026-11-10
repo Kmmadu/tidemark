@@ -1,15 +1,18 @@
 """
 tidemark.core.credentials
 ─────────────────────────
-TEMPORARY credential source for M1 only.
-
-Until M2's CredentialStore lands, this module reads credentials from the
-environment (``TIDEMARK_USER`` / ``TIDEMARK_PASS``) or, if those are unset,
-prompts on the terminal with ``getpass``.
+TEMPORARY credential source for M1 until M2's CredentialStore replaces it.
 
 Nothing here writes credentials anywhere. Nothing here logs them.
 Every caller in M1 must treat what this module returns as opaque and never
 persist it.
+
+M3.1-5b step 6:
+- ``Credentials`` gains an optional ``enable_secret`` field. It is not yet
+  read by any production path; M3.1-4 (credentials provider) will supply it
+  from the ``CredentialStore`` and ``apply_restore`` will pass it to the
+  driver only when ``profile.requires_enable`` is true.
+- ``__repr__`` masks ``username``, ``password`` and (when set) ``enable_secret``.
 """
 
 from __future__ import annotations
@@ -21,13 +24,20 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Credentials:
-    """A username/password pair. Never log or serialise this."""
+    """A username/password pair and optional enable secret.
+
+    Never log or serialise this. ``__repr__`` masks all secret fields.
+    """
 
     username: str
     password: str
+    enable_secret: str | None = None
 
     def __repr__(self) -> str:  # pragma: no cover - defensive
-        return "Credentials(username=<redacted>, password=<redacted>)"
+        parts = ["username=<redacted>", "password=<redacted>"]
+        if self.enable_secret is not None:
+            parts.append("enable_secret=<redacted>")
+        return f"Credentials({', '.join(parts)})"
 
 
 def read_credentials(prompt_device: str | None = None) -> Credentials:
