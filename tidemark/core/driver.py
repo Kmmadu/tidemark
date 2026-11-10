@@ -8,16 +8,18 @@ The driver reads ``netmiko_device_type``, ``pre_commands`` and
 vendor-specific logic. Adding a vendor is a YAML file, not a Python class.
 
 For the ``custom`` profile, ``device.custom_command`` (when set) overrides
-``profile.fetch_commands``. This is the universal-vendor escape hatch: the
-user types the fetch command themselves in ``device add --custom-command``.
-No other profile accepts a per-device override — a vendor profile's fetch
-command is part of its contract with ``invalid_patterns``/``min_length``.
+``profile.fetch_commands``. This is the universal-vendor escape hatch.
 
-M3.1-5b step 3 introduces ``fetch_live()``, which step 4 uses when a live
-read against the running config is required (plan/apply current-state
-checks). Today ``fetch()`` and ``fetch_live()`` produce identical results.
-They will diverge in step 4: ``fetch()`` will be for the backup path, and
-``fetch_live()`` will always re-read the device.
+``fetch()`` is the backup-path fetch. ``fetch_live()`` is for the plan/apply
+path where the current state on the device must be read directly. They are
+identical today; step 5 (``apply_restore``) calls ``fetch_live()`` so the
+distinction matters semantically.
+
+M3.1-4 A1:
+- ``DriverAuthError`` is raised for ``NetmikoAuthenticationException``,
+  distinct from the base ``DriverError``. Authentication failures are not
+  transient (retrying can lock TACACS/RADIUS accounts), so ``run_backup``
+  does not retry them.
 """
 
 from __future__ import annotations
@@ -40,7 +42,16 @@ logger = logging.getLogger(__name__)
 
 
 class DriverError(RuntimeError):
-    """Raised for connection and fetch errors that callers should catch."""
+    """Base class for driver connection and fetch errors."""
+
+
+class DriverAuthError(DriverError):
+    """Raised when authentication fails.
+
+    Distinct from the base ``DriverError`` so callers can skip retries.
+    Retrying a failed password can lock the account on TACACS/RADIUS-backed
+    devices.
+    """
 
 
 @dataclass
@@ -76,11 +87,15 @@ class Driver:
             "conn_timeout": self._connect_timeout,
         }
         if self._profile.requires_enable:
-            kwargs["secret"] = self._credentials.password
+            kwargs["secret"] = (
+                self._credentials.enable_secret or self._credentials.password
+            )
         try:
             return ConnectHandler(**kwargs)
         except NetmikoAuthenticationException as exc:
-            raise DriverError(
+            # Authentication failures are not transient. Raise the distinct
+            # subclass so run_backup knows not to retry.
+            raise DriverAuthError(
                 f"authentication failed for {self._device.host}"
             ) from exc
         except NetmikoTimeoutException as exc:
@@ -106,11 +121,7 @@ class Driver:
         return list(self._profile.fetch_commands)
 
     def _fetch_with(self, conn: ConnectHandler) -> FetchResult:
-        """Run the profile's fetch flow on an already-open connection.
-
-        Shared by ``fetch()`` and ``fetch_live()``. Does not open or close
-        the connection — the caller owns its lifecycle.
-        """
+        """Run the profile's fetch flow on an already-open connection."""
         if self._profile.requires_enable:
             try:
                 conn.enable()
@@ -141,12 +152,7 @@ class Driver:
         return FetchResult(text=text)
 
     def fetch(self) -> FetchResult:
-        """Open a connection, run the fetch flow, close, return the result.
-
-        This is the backup-path fetch. It will be replaced in step 4 with a
-        call that only runs when the backup job needs a fresh read; the
-        ``apply_restore`` verification path will use ``fetch_live()``.
-        """
+        """Open a connection, run the fetch flow, close, return the result."""
         conn = self._connect()
         try:
             return self._fetch_with(conn)
@@ -157,13 +163,7 @@ class Driver:
                 pass
 
     def fetch_live(self) -> FetchResult:
-        """Fetch the running config from the device, on a fresh connection.
-
-        Identical to ``fetch()`` today. Step 4 makes the distinction
-        meaningful: ``plan_restore`` and ``apply_restore`` will call
-        ``fetch_live()`` when the current state on the device must be read
-        directly, not the committed backup.
-        """
+        """Fetch the running config from the device, on a fresh connection."""
         conn = self._connect()
         try:
             return self._fetch_with(conn)

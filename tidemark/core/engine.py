@@ -7,6 +7,11 @@ High-level operations: ``run_backup`` for one device, ``run_many`` for many.
 runs backups in worker threads and emits ``ProgressEvent``s. M4 will add a
 ``DaemonBackupRunner`` that enqueues commands for ``tidemarkd`` without
 changing the GUI.
+
+M3.1-4 A1:
+- ``run_backup`` does **not** retry on ``DriverAuthError`` — retrying a
+  failed password can lock TACACS/RADIUS accounts. It still retries on the
+  base ``DriverError`` (timeouts, connection errors).
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ from typing import Protocol
 
 from tidemark.core.credentials import Credentials
 from tidemark.core.diffing import unified_diff
-from tidemark.core.driver import Driver, DriverError
+from tidemark.core.driver import Driver, DriverAuthError, DriverError
 from tidemark.core.models import (
     BackupResult,
     Device,
@@ -81,6 +86,15 @@ def run_backup(
         try:
             raw = driver.fetch().text
             break
+        except DriverAuthError as exc:
+            # Authentication failures are not transient. Retrying can lock
+            # accounts on TACACS/RADIUS. Do not retry.
+            last_error = str(exc)
+            logger.warning(
+                "backup authentication failed for %s: %s",
+                device.display_name(), exc,
+            )
+            break
         except DriverError as exc:
             last_error = str(exc)
             logger.warning(
@@ -137,7 +151,12 @@ def run_many(
     on_progress: Callable[[ProgressEvent], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[BackupResult]:
-    """Run ``run_backup`` for many devices in parallel."""
+    """Run ``run_backup`` for many devices in parallel.
+
+    The ``credentials`` parameter is a single fixed set of credentials for
+    all devices. Part B will introduce a ``CredentialProvider`` for per-device
+    refs; this function's signature will change then.
+    """
     device_list = list(devices)
     results: list[BackupResult] = []
 
@@ -169,7 +188,11 @@ def run_many(
 
 
 class BackupRunner(Protocol):
-    """Interface used by the GUI (M3) and CLI (M1c) to run backups."""
+    """Interface used by the GUI (M3) and CLI (M1c) to run backups.
+
+    M1 ships ``DirectBackupRunner``. M4 will add a ``DaemonBackupRunner``
+    that enqueues a command for the daemon without changing the GUI.
+    """
 
     def run_one(
         self,
@@ -186,7 +209,12 @@ class BackupRunner(Protocol):
 
 
 class DirectBackupRunner:
-    """A ``BackupRunner`` that runs backups in worker threads."""
+    """A ``BackupRunner`` that runs backups in worker threads.
+
+    Part B will replace the fixed ``credentials`` with a required
+    ``CredentialProvider`` and resolve per device. Until then, the fixed
+    ``credentials`` path is preserved.
+    """
 
     def __init__(
         self,
