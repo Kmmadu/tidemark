@@ -8,10 +8,12 @@ runs backups in worker threads and emits ``ProgressEvent``s. M4 will add a
 ``DaemonBackupRunner`` that enqueues commands for ``tidemarkd`` without
 changing the GUI.
 
-M3.1-4 A1:
-- ``run_backup`` does **not** retry on ``DriverAuthError`` — retrying a
-  failed password can lock TACACS/RADIUS accounts. It still retries on the
-  base ``DriverError`` (timeouts, connection errors).
+M3.1-4 B:
+- ``run_many`` and ``DirectBackupRunner`` take a required ``CredentialProvider``
+  and resolve per device via ``resolve_credentials(device, provider)``.
+  ``run_backup`` still takes a ``Credentials`` — the resolver lives at the
+  edge. There is no optional-parameter fallback; ``--use-env-credentials``
+  wraps ``read_credentials()`` in a ``StaticCredentialProvider``.
 """
 
 from __future__ import annotations
@@ -24,7 +26,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from typing import Protocol
 
-from tidemark.core.credentials import Credentials
+from tidemark.core.credentials import (
+    CredentialNotFound,
+    CredentialProvider,
+    Credentials,
+    resolve_credentials,
+)
 from tidemark.core.diffing import unified_diff
 from tidemark.core.driver import Driver, DriverAuthError, DriverError
 from tidemark.core.models import (
@@ -145,7 +152,7 @@ def run_backup(
 def run_many(
     devices: Iterable[Device],
     profiles: ProfileRegistry,
-    credentials: Credentials,
+    credential_provider: CredentialProvider,
     *,
     max_workers: int = 5,
     on_progress: Callable[[ProgressEvent], None] | None = None,
@@ -153,15 +160,29 @@ def run_many(
 ) -> list[BackupResult]:
     """Run ``run_backup`` for many devices in parallel.
 
-    The ``credentials`` parameter is a single fixed set of credentials for
-    all devices. Part B will introduce a ``CredentialProvider`` for per-device
-    refs; this function's signature will change then.
+    Each device resolves its credentials via
+    ``resolve_credentials(device, credential_provider)`` at the moment of
+    its run. A device whose ref is missing (``CredentialNotFound``) produces
+    a ``FAILED`` result for that device; the others continue.
     """
     device_list = list(devices)
     results: list[BackupResult] = []
 
     def _one(device: Device) -> BackupResult:
         profile = profiles.get(device.profile_id)
+        try:
+            credentials = resolve_credentials(device, credential_provider)
+        except CredentialNotFound as exc:
+            logger.warning(
+                "backup skipped for %s: %s", device.display_name(), exc,
+            )
+            return BackupResult(
+                device=device,
+                status=RunStatus.FAILED,
+                started_at_utc=_now_utc(),
+                finished_at_utc=_now_utc(),
+                error=str(exc),
+            )
         return run_backup(
             device, profile, credentials,
             on_progress=on_progress, cancel_event=cancel_event,
@@ -211,22 +232,22 @@ class BackupRunner(Protocol):
 class DirectBackupRunner:
     """A ``BackupRunner`` that runs backups in worker threads.
 
-    Part B will replace the fixed ``credentials`` with a required
-    ``CredentialProvider`` and resolve per device. Until then, the fixed
-    ``credentials`` path is preserved.
+    Resolves credentials per device via the provider at the moment of the
+    run. A missing ref produces a ``FAILED`` result for that device without
+    crashing the run.
     """
 
     def __init__(
         self,
         devices: list[Device],
         profiles: ProfileRegistry,
-        credentials: Credentials,
+        credential_provider: CredentialProvider,
         *,
         max_workers: int = 5,
     ) -> None:
         self._devices = devices
         self._profiles = profiles
-        self._credentials = credentials
+        self._credential_provider = credential_provider
         self._max_workers = max_workers
 
     def run_one(
@@ -235,8 +256,21 @@ class DirectBackupRunner:
         on_progress: Callable[[ProgressEvent], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> BackupResult:
+        try:
+            credentials = resolve_credentials(device, self._credential_provider)
+        except CredentialNotFound as exc:
+            logger.warning(
+                "backup skipped for %s: %s", device.display_name(), exc,
+            )
+            return BackupResult(
+                device=device,
+                status=RunStatus.FAILED,
+                started_at_utc=_now_utc(),
+                finished_at_utc=_now_utc(),
+                error=str(exc),
+            )
         return run_backup(
-            device, self._profiles.get(device.profile_id), self._credentials,
+            device, self._profiles.get(device.profile_id), credentials,
             on_progress=on_progress, cancel_event=cancel_event,
         )
 
@@ -248,7 +282,7 @@ class DirectBackupRunner:
         return run_many(
             self._devices,
             self._profiles,
-            self._credentials,
+            self._credential_provider,
             max_workers=self._max_workers,
             on_progress=on_progress,
             cancel_event=cancel_event,

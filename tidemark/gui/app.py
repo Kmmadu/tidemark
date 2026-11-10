@@ -50,15 +50,24 @@ def main(argv: list[str] | None = None) -> int:
         migrate(db)
         ConfigRepo(paths.configs_git_dir)
 
-        from tidemark.core.credentials import read_credentials
+        # Interim (M3.1-4 B): env-credentials wrapped in a
+        # StaticCredentialProvider. Part C wires the store provider and
+        # honours a --use-env-credentials flag.
+        from tidemark.core.credentials import (
+            StaticCredentialProvider,
+            read_credentials,
+        )
         from tidemark.core.engine import DirectBackupRunner
         from tidemark.core.profiles import ProfileRegistry
         from tidemark.store.repositories import DeviceRepo
 
         devices = DeviceRepo(db).list(enabled_only=True)
         profiles = ProfileRegistry(user_profiles_dir=paths.user_profiles_dir)
-        creds = read_credentials(prompt_device="tidemark-gui")
-        runner = DirectBackupRunner(devices, profiles, creds, max_workers=5)
+        env_credentials = read_credentials(prompt_device="tidemark-gui")
+        provider = StaticCredentialProvider(env_credentials)
+        runner = DirectBackupRunner(
+            devices, profiles, provider, max_workers=5,
+        )
 
     app = QApplication(argv)
     app.setApplicationName("Tidemark")

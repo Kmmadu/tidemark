@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 
 from tidemark.core import engine as engine_mod
-from tidemark.core.credentials import Credentials
+from tidemark.core.credentials import Credentials, StaticCredentialProvider
 from tidemark.core.driver import DriverError, FetchResult
 from tidemark.core.models import Device, RunStatus, VendorProfile
 from tidemark.core.profiles import ProfileRegistry
@@ -94,9 +94,11 @@ def test_run_many_isolates_failures() -> None:
 
     reg = ProfileRegistry()
     with patch.object(engine_mod, "run_backup", side_effect=_fake_run):
-        results = engine_mod.run_many(
-            [good, bad], reg, Credentials("u", "p"), max_workers=2,
-        )
+            results = engine_mod.run_many(
+                [good, bad], reg,
+                StaticCredentialProvider(Credentials("u", "p")),
+                max_workers=2,
+            )
     assert len(results) == 2
     statuses = {r.device.name: r.status for r in results}
     assert statuses["good"] is RunStatus.SUCCESS

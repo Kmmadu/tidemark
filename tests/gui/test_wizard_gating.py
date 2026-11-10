@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("PySide6")
 
 from tidemark.core import engine as engine_mod
-from tidemark.core.credentials import Credentials
+from tidemark.core.credentials import Credentials, StaticCredentialProvider
 from tidemark.core.driver import FetchResult
 from tidemark.core.engine import DirectBackupRunner
 from tidemark.core.models import Device
@@ -45,7 +45,8 @@ def _seeded(tmp_path: Path):
     paths = Paths(config_dir=tmp_path, data_dir=tmp_path, state_dir=tmp_path)
     paths.ensure_dirs()
     runner = DirectBackupRunner(
-        [device], ProfileRegistry(), Credentials("u", "p"),
+        [device], ProfileRegistry(),
+        StaticCredentialProvider(Credentials("u", "p")),
     )
     return db, paths, device, runner
 

@@ -12,7 +12,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtGui import QCloseEvent
 
 from tidemark.core import engine as engine_mod
-from tidemark.core.credentials import Credentials
+from tidemark.core.credentials import Credentials, StaticCredentialProvider
 from tidemark.core.driver import FetchResult
 from tidemark.core.engine import DirectBackupRunner
 from tidemark.core.models import Device
@@ -49,7 +49,8 @@ def _wizard(tmp_path: Path) -> RestoreWizard:
     paths = Paths(config_dir=tmp_path, data_dir=tmp_path, state_dir=tmp_path)
     paths.ensure_dirs()
     runner = DirectBackupRunner(
-        [device], ProfileRegistry(), Credentials("u", "p"),
+        [device], ProfileRegistry(),
+        StaticCredentialProvider(Credentials("u", "p")),
     )
     return RestoreWizard(db, paths, device, runner)
 
