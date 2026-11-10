@@ -17,6 +17,8 @@ Flow:
    - Refuses if the target snapshot is a pre-restore.
    - Refuses if the target snapshot is redacted (M3.1).
    - Takes the per-device lock (M3.1-5b). Fails fast if already held.
+   - Sweeps stale ``pending`` rows (M3.1-4 A1) so a crashed restore's row
+     is visible as ``unverified`` before the refusal check runs.
    - Refuses if the device has an unresolved unverified attempt (M3.1-5),
      **before** the ``no_changes`` short-circuit.
    - Refuses if the typed token does not equal ``plan.confirm_token``.
@@ -46,14 +48,15 @@ The pre-restore snapshot is the safety net: because we do not save until
 verification passes, a device that fails to verify can be reloaded into its
 previous startup-config with no data loss.
 
-M3.1-5b step 5:
-- ``apply_restore`` fetches live from the device for both the staleness
-  check and the pre-restore snapshot. This closes the "pre-restore snapshot
-  uses the stored backup instead of a live fetch" gap.
-- Phase-based outcomes: connect / live-fetch / pre-snapshot failures are
-  ``FAILED`` (nothing sent); post-send failures are ``UNVERIFIED``.
-- Per-command error detection: a rejected command stops the loop and marks
-  the attempt ``UNVERIFIED``.
+M3.1-4 A1:
+- ``apply_restore`` calls ``sweep_stale()`` at the top of the device lock,
+  before the unresolved-unverified check. ``unresolved_unverified_for_device``
+  filters on ``outcome = 'unverified'`` and cannot see a ``pending`` row left
+  by a crashed restore; sweeping inside the lock is what makes the refusal
+  deterministic for any caller (CLI, wizard, tests, future daemon).
+- ``ConnectHandler`` kwargs honour ``credentials.enable_secret`` when the
+  profile requires enable, falling back to ``credentials.password`` for
+  backward compatibility.
 """
 
 from __future__ import annotations
@@ -402,7 +405,14 @@ def apply_restore(
 
     # 2. Take the device lock before doing anything that looks like a claim.
     with device_lock(state_dir, plan.device.name):
-        # 2a. Refuse if the device has an unresolved unverified attempt.
+        # 2a. Sweep stale pending rows first. A crashed restore leaves a
+        # ``pending`` row; ``unresolved_unverified_for_device`` filters on
+        # ``outcome = 'unverified'`` and cannot see it. Sweeping inside the
+        # lock (before the check, before begin()) is what makes the refusal
+        # deterministic for any caller.
+        RestoreAttemptsRepo(db).sweep_stale()
+
+        # 2b. Refuse if the device has an unresolved unverified attempt.
         # Runs before the ``no_changes`` short-circuit: a device with an
         # unresolved unverified attempt must be acknowledged even for a
         # restore that turns out to be a no-op.
@@ -426,7 +436,7 @@ def apply_restore(
             _notify("no changes to apply")
             return AttemptOutcome.SUCCESS
 
-        # 2b. Live fetch #1 — for the staleness check. A failure here has
+        # 2c. Live fetch #1 — for the staleness check. A failure here has
         # not touched the device; there is no attempt row yet.
         _notify("fetching live configuration")
         driver = Driver(plan.device, plan.profile, credentials)
@@ -500,7 +510,7 @@ def apply_restore(
             "conn_timeout": 20,
         }
         if plan.profile.requires_enable:
-            kwargs["secret"] = credentials.password
+            kwargs["secret"] = credentials.enable_secret or credentials.password
 
         conn = None
         try:
