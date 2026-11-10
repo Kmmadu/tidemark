@@ -43,9 +43,9 @@ def test_migration_v4_adds_columns(tmp_path: Path) -> None:
         (now,),
     )
 
-    # Migrate to v4.
+    # Migrate to the current schema version (v5 today).
     version = migrate(db)
-    assert version == 4
+    assert version == 5
 
     # resolves_attempt_id exists and is NULL for existing rows.
     row = conn.execute(
@@ -62,6 +62,7 @@ def test_migration_v4_adds_columns(tmp_path: Path) -> None:
 
 
 def test_resolve_sets_resolves_attempt_id(tmp_path: Path) -> None:
+    from tidemark.core.models import Device
     from tidemark.store.repositories import DeviceRepo
     from tidemark.store.restore_attempts import (
         AttemptOutcome,
@@ -70,12 +71,10 @@ def test_resolve_sets_resolves_attempt_id(tmp_path: Path) -> None:
 
     db = Database(tmp_path / "t.db")
     migrate(db)
-    device = DeviceRepo(db).add(
-        __import__("tidemark.core.models", fromlist=["Device"]).Device(
-            name="core", host="10.0.0.1", port=22,
-            profile_id="cisco_ios", credential_ref="default",
-        )
-    )
+    device = DeviceRepo(db).add(Device(
+        name="core", host="10.0.0.1", port=22,
+        profile_id="cisco_ios", credential_ref="default",
+    ))
     repo = RestoreAttemptsRepo(db)
     unv = repo.begin(device.id or 0, None, "op", "h")
     repo.finish(unv.id, AttemptOutcome.UNVERIFIED, "test")
@@ -109,8 +108,7 @@ def test_acknowledge_clears_unresolved(tmp_path: Path) -> None:
     repo = RestoreAttemptsRepo(db)
     unv = repo.begin(device.id or 0, None, "op", "h")
     repo.finish(unv.id, AttemptOutcome.UNVERIFIED, "test")
-    assert repo.unresolved_unverified_for_device(device.id or 0) == [unv] or \
-           len(repo.unresolved_unverified_for_device(device.id or 0)) == 1
+    assert len(repo.unresolved_unverified_for_device(device.id or 0)) == 1
 
     # A different attempt explicitly acknowledges the unverified one.
     new_attempt = repo.begin(device.id or 0, None, "op", "h2")

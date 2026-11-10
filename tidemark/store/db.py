@@ -10,6 +10,12 @@ SQLite database for inventory, runs, snapshots, attempts and settings.
 - ``foreign_keys=ON`` and ``busy_timeout=5000`` on every connection.
 
 No SQL lives outside ``tidemark/store/``.
+
+M3.1-4 A2:
+- Migration v5 adds ``credential_refs``: a hint table indexing which
+  credential ref names exist and which backend holds them. The secrets live
+  in the keyring or the encrypted file; the index only tracks presence.
+  ``list_refs()`` reads this table; ``check`` is the authority.
 """
 
 from __future__ import annotations
@@ -123,6 +129,22 @@ _MIGRATIONS: list[tuple[int, list[str]]] = [
             )
             """,
             "CREATE INDEX idx_attempt_acks_acked ON restore_attempt_acks(acked_attempt_id)",
+        ],
+    ),
+    (
+        5,
+        [
+            # M3.1-4 A2: index of credential ref names. The secrets live in
+            # the keyring or the encrypted file; this table tracks which
+            # refs exist and which backend holds them. `list_refs()` reads
+            # this table; `credentials check` is authoritative.
+            """
+            CREATE TABLE credential_refs (
+                ref        TEXT PRIMARY KEY,
+                backend    TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
         ],
     ),
 ]

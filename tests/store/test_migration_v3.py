@@ -10,8 +10,8 @@ from tidemark.store.db import _MIGRATIONS, Database, migrate
 
 def test_migration_v3_defaults_existing_rows(tmp_path: Path) -> None:
     """Build a v3 DB (is_redacted column exists), insert a pre-v4 row, then
-    migrate to v4. Confirms that the v3 default (0) is preserved and that
-    v4 does not alter it.
+    migrate to the current schema version. Confirms that the v3 default (0)
+    is preserved through the later migrations.
     """
 
     # Build a v3 DB by applying only migrations 1..3.
@@ -48,11 +48,11 @@ def test_migration_v3_defaults_existing_rows(tmp_path: Path) -> None:
         (now, "a" * 64),
     )
 
-    # Migrate to v4 (v3 columns already present from the v3 build above).
+    # Migrate to the current schema version (v5 today).
     version = migrate(db)
-    assert version == 4
+    assert version == 5
 
-    # The v3 default survived the v4 migration.
+    # The v3 default survived the later migrations.
     snap = conn.execute(
         "SELECT is_redacted FROM snapshots WHERE id = 1"
     ).fetchone()
