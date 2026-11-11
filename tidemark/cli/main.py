@@ -7,17 +7,20 @@ Commands
 ────────
   tidemark init
   tidemark device add NAME [flags] | list
-  tidemark backup --all | --device NAME
+  tidemark backup [--all | --device NAME] [--use-env-credentials]
   tidemark history --device NAME
   tidemark diff DEVICE [--from ID --to ID]
   tidemark import-yaml PATH
   tidemark credentials status | set-backend {keyring|file}
             | migrate-keyring-to-file | migrate-file-to-keyring
             | change-passphrase | reindex
+            | set REF | list | delete REF | check
   tidemark restore-plan DEVICE [--snapshot ID] [--allow-removals]
+                         [--use-env-credentials]
   tidemark restore-apply DEVICE --plan-hash HASH --confirm TOKEN
                          [--ack CODE ...] [--allow-removals]
                          [--acknowledge-unverified ID ...]
+                         [--use-env-credentials]
   tidemark restore resolve ATTEMPT_ID --note TEXT
   tidemark --version
 
@@ -25,14 +28,22 @@ Exit codes
 ──────────
   0 success, 1 runtime error, 2 usage error.
 
-M3.1-4 A2:
-- ``credentials reindex`` calls ``reconcile(store, db)`` to backfill the
-  credential_refs index for credentials saved before the index existed.
-- Migration commands construct ``KeyringStore(db)`` and
-  ``EncryptedFileStore(path, provider, db)`` with the new signatures, and
-  update the index through the store's own set/delete (which respects the
-  backend-mismatch rule: delete on the old backend does not remove the row
-  the new backend's set just wrote).
+Credentials
+───────────
+By default `backup`, `restore-plan` and `restore-apply` resolve each
+device's `credential_ref` through the configured `CredentialStore`
+(keyring or encrypted file). `--use-env-credentials` opts into the
+legacy `TIDEMARK_USER` / `TIDEMARK_PASS` (or getpass) path instead,
+wrapped in a `StaticCredentialProvider`.
+
+`credentials set <ref>` prompts twice for the password and confirms
+before overwriting. `credentials check` is the authority on whether
+each device's ref actually resolves — `list` reads only the index hint.
+
+Password prompts use ``getpass.getpass`` when stdin is a terminal, and
+fall back to plain ``input`` when stdin is piped (CI, tests, scripts).
+``getpass.getpass`` on Unix opens ``/dev/tty`` and ignores piped stdin,
+which would otherwise hang any scripted invocation.
 """
 
 from __future__ import annotations
@@ -44,7 +55,13 @@ import sys
 from pathlib import Path
 
 from tidemark import __version__
-from tidemark.core.credentials import read_credentials
+from tidemark.core.credentials import (
+    CredentialNotFound,
+    CredentialProvider,
+    StaticCredentialProvider,
+    read_credentials,
+    resolve_credentials,
+)
 from tidemark.core.models import Device, RunStatus
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.redact import redact
@@ -62,8 +79,9 @@ from tidemark.core.restore import (
 )
 from tidemark.core.restore_risk_ios import Severity
 from tidemark.store.credentials import (
-    CredentialNotFound,
+    CredentialStore,
     CredentialStoreFactory,
+    CredentialStoreUnavailable,
     EncryptedFileStore,
     InteractivePassphraseProvider,
     KeyringStore,
@@ -101,13 +119,25 @@ class _Context:
     def close(self) -> None:
         self.db.close()
 
-    def open_credential_store(self):
+    def open_credential_store(self) -> CredentialStore:
         factory = CredentialStoreFactory(self.paths.config_dir, self.db)
         provider = passphrase_provider_from_env() or InteractivePassphraseProvider()
         return factory.open(passphrase_provider=provider)
 
-    def open_credential_store_factory(self):
+    def open_credential_store_factory(self) -> CredentialStoreFactory:
         return CredentialStoreFactory(self.paths.config_dir, self.db)
+
+    def open_credential_store_or_none(self) -> CredentialStore | None:
+        """Open the store, or return None with a warning if it can't.
+
+        Used by commands that need a provider but should fall back gracefully
+        (e.g. `backup` with `--use-env-credentials`).
+        """
+        try:
+            return self.open_credential_store()
+        except CredentialStoreUnavailable as exc:
+            _warn(str(exc))
+            return None
 
 
 # ── Formatting helpers ─────────────────────────────────────────────────────
@@ -128,6 +158,21 @@ def _warn(msg: str) -> None:
     print(f"[tidemark] {redact(msg)}", file=sys.stderr)
 
 
+def _prompt_password(prompt: str) -> str:
+    """Prompt for a password.
+
+    Prefers ``getpass`` when stdin is a terminal (the usual interactive
+    case, so the password does not echo). Falls back to ``input`` when
+    stdin is not a tty — piped stdin, CI, or a test harness — so the CLI
+    is scriptable. ``getpass.getpass`` on Unix opens ``/dev/tty`` and
+    ignores piped stdin, which would hang any scripted invocation.
+    """
+    if sys.stdin.isatty():
+        import getpass
+        return getpass.getpass(prompt)
+    return input(prompt)
+
+
 def _require_restore_allowed() -> bool:
     if os.getenv("ALLOW_RESTORE", "false").lower() != "true":
         _warn(
@@ -136,6 +181,22 @@ def _require_restore_allowed() -> bool:
         )
         return False
     return True
+
+
+def _provider_from_flag(ctx: _Context, use_env: bool) -> CredentialProvider:
+    """Return the credential provider for this invocation.
+
+    Default: the store's provider (KeyringStore or EncryptedFileStore,
+    which both satisfy CredentialProvider structurally).
+    With `use_env=True`: a StaticCredentialProvider wrapping env/getpass.
+
+    Raises CredentialStoreUnavailable if the store cannot be opened and
+    `use_env` is False.
+    """
+    if use_env:
+        return StaticCredentialProvider(read_credentials())
+    store = ctx.open_credential_store()
+    return store  # CredentialStore satisfies CredentialProvider structurally
 
 
 # ── Commands: init / device / backup / history / diff / import-yaml ───────
@@ -238,12 +299,20 @@ def cmd_backup(args: argparse.Namespace) -> int:
         profiles = ProfileRegistry(user_profiles_dir=paths.user_profiles_dir)
         config_repo = ConfigRepo(paths.configs_git_dir)
 
-        credentials = read_credentials(
-            prompt_device=", ".join(d.name for d in devices)
-        )
+        try:
+            provider = _provider_from_flag(ctx, args.use_env_credentials)
+        except CredentialStoreUnavailable as exc:
+            _warn(str(exc))
+            return 1
 
         counts = {"OK": 0, "UNCHANGED": 0, "FAILED": 0}
         for device in devices:
+            try:
+                credentials = resolve_credentials(device, provider)
+            except CredentialNotFound as exc:
+                counts["FAILED"] += 1
+                print(f"[FAILED]     {device.name:<24}{redact(str(exc))}")
+                continue
             try:
                 result = backup_and_persist(
                     device, profiles.get(device.profile_id),
@@ -433,8 +502,6 @@ def cmd_credentials_migrate_k2f(_args: argparse.Namespace) -> int:
             _warn(f"keyring is not usable in this process ({reason})")
             return 1
 
-        # Index is the source of ref names. Fallback to the legacy
-        # "default"-only path if the index is empty (a store from before v5).
         refs = CredentialRefsRepo(ctx.db).list() or ["default"]
 
         src = KeyringStore(ctx.db)
@@ -449,9 +516,6 @@ def cmd_credentials_migrate_k2f(_args: argparse.Namespace) -> int:
                 u, p = src.get(ref)
             except CredentialNotFound:
                 continue
-            # set(new) then delete(old). delete respects backend match:
-            # the row just written by dst.set has backend='file', so
-            # src.delete won't remove it.
             dst.set(ref, u, p)
             src.delete(ref)
             migrated += 1
@@ -479,7 +543,7 @@ def cmd_credentials_migrate_f2k(_args: argparse.Namespace) -> int:
         dst = KeyringStore(ctx.db)
 
         refs = CredentialRefsRepo(ctx.db).list() or ["default"]
-        payload = src._read_payload()  # internal, but the migration is privileged
+        payload = src._read_payload()  # internal, migration is privileged
         refs_from_file = list(payload.get("credentials", {}).keys())
         all_refs = sorted(set(refs) | set(refs_from_file))
 
@@ -503,8 +567,6 @@ def cmd_credentials_migrate_f2k(_args: argparse.Namespace) -> int:
 
 
 def cmd_credentials_change_passphrase(_args: argparse.Namespace) -> int:
-    import getpass
-
     paths = default_paths()
     paths.ensure_dirs()
     ctx = _Context(paths)
@@ -513,9 +575,9 @@ def cmd_credentials_change_passphrase(_args: argparse.Namespace) -> int:
         if not file_path.exists():
             _warn(f"no file store at {file_path}")
             return 1
-        old = getpass.getpass("Current passphrase: ")
-        new1 = getpass.getpass("New passphrase: ")
-        new2 = getpass.getpass("Confirm new passphrase: ")
+        old = _prompt_password("Current passphrase: ")
+        new1 = _prompt_password("New passphrase: ")
+        new2 = _prompt_password("Confirm new passphrase: ")
         if new1 != new2:
             _warn("passphrases do not match")
             return 1
@@ -538,20 +600,14 @@ def cmd_credentials_change_passphrase(_args: argparse.Namespace) -> int:
 
 
 def cmd_credentials_reindex(_args: argparse.Namespace) -> int:
-    """Backfill the credential_refs index.
-
-    Probes `{"default"} ∪ {device.credential_ref}` — the refs the DB says
-    matter — and indexes those that resolve. Cannot read a locked file
-    store; if locked, prints a message pointing at `credentials status`.
-    """
     paths = default_paths()
     paths.ensure_dirs()
     ctx = _Context(paths)
     try:
         try:
             store = ctx.open_credential_store()
-        except Exception as exc:  # noqa: BLE001
-            _warn(f"could not open credential store: {exc}")
+        except CredentialStoreUnavailable as exc:
+            _warn(str(exc))
             return 1
         indexed = reconcile(store, ctx.db)
         if not indexed:
@@ -561,6 +617,129 @@ def cmd_credentials_reindex(_args: argparse.Namespace) -> int:
             for ref in indexed:
                 print(f"  - {ref} ({store.kind})")
         return 0
+    finally:
+        ctx.close()
+
+
+def cmd_credentials_set(args: argparse.Namespace) -> int:
+    """Add or replace a credential ref."""
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        store = ctx.open_credential_store()
+        ref = args.ref
+
+        # Confirm before overwriting.
+        existing = store.list_refs()
+        if ref in existing:
+            answer = input(
+                f"ref {ref!r} already exists; overwrite? [y/N]: "
+            ).strip().lower()
+            if answer != "y":
+                print("cancelled")
+                return 1
+
+        username = args.username or input(f"username for {ref}: ").strip()
+        if not username:
+            _warn("username is required")
+            return 1
+        password1 = _prompt_password(f"password for {ref}: ")
+        password2 = _prompt_password(f"password for {ref} (again): ")
+        if password1 != password2:
+            _warn("passwords do not match")
+            return 1
+        if not password1:
+            _warn("password is required")
+            return 1
+
+        store.set(ref, username, password1)
+        print(f"set ref {ref!r} ({store.kind})")
+        return 0
+    except CredentialStoreUnavailable as exc:
+        _warn(str(exc))
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        _warn(f"failed to set ref: {exc}")
+        return 1
+    finally:
+        ctx.close()
+
+
+def cmd_credentials_list(_args: argparse.Namespace) -> int:
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        refs = CredentialRefsRepo(ctx.db).list()
+        if not refs:
+            print("(no credential refs)")
+            return 0
+        for ref in refs:
+            backend = CredentialRefsRepo(ctx.db).backend_of(ref) or "?"
+            print(f"{ref}\t{backend}")
+        return 0
+    finally:
+        ctx.close()
+
+
+def cmd_credentials_delete(args: argparse.Namespace) -> int:
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        store = ctx.open_credential_store()
+        ref = args.ref
+
+        # Refuse if a device still references this ref.
+        devices = DeviceRepo(ctx.db).list()
+        still_used = [d.name for d in devices if d.credential_ref == ref]
+        if still_used:
+            _warn(
+                f"ref {ref!r} is still referenced by device(s): "
+                f"{', '.join(still_used)}; reassign them first"
+            )
+            return 1
+
+        store.delete(ref)
+        print(f"deleted ref {ref!r}")
+        return 0
+    except CredentialStoreUnavailable as exc:
+        _warn(str(exc))
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        _warn(f"failed to delete ref: {exc}")
+        return 1
+    finally:
+        ctx.close()
+
+
+def cmd_credentials_check(_args: argparse.Namespace) -> int:
+    """For every device, verify its ref resolves. Authority over `list`."""
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        try:
+            store = ctx.open_credential_store()
+        except CredentialStoreUnavailable as exc:
+            _warn(str(exc))
+            return 1
+
+        devices = DeviceRepo(ctx.db).list()
+        failures = 0
+        for device in devices:
+            ref = device.credential_ref or "default"
+            try:
+                store.get(ref)
+                print(f"{device.name}: {ref} (ok)")
+            except CredentialNotFound:
+                print(f"{device.name}: {ref} (missing)")
+                failures += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"{device.name}: {ref} (error: {exc})")
+                failures += 1
+        return 0 if failures == 0 else 1
     finally:
         ctx.close()
 
@@ -603,9 +782,14 @@ def _refresh_current_config(
     ctx: _Context,
     profiles: ProfileRegistry,
     config_repo: ConfigRepo,
+    provider: CredentialProvider,
 ) -> str:
     """Refresh the device's running config before planning."""
-    credentials = read_credentials(prompt_device=device.name)
+    try:
+        credentials = resolve_credentials(device, provider)
+    except CredentialNotFound as exc:
+        raise RestoreError(str(exc)) from exc
+
     try:
         result = backup_and_persist(
             device, profiles.get(device.profile_id),
@@ -648,10 +832,16 @@ def cmd_restore_plan(args: argparse.Namespace) -> int:
 
         config_repo = ConfigRepo(paths.configs_git_dir)
 
+        try:
+            provider = _provider_from_flag(ctx, args.use_env_credentials)
+        except CredentialStoreUnavailable as exc:
+            _warn(str(exc))
+            return 1
+
         print(f"refreshing {device.name}…", file=sys.stderr)
         try:
             current_text = _refresh_current_config(
-                device, ctx, profiles, config_repo,
+                device, ctx, profiles, config_repo, provider,
             )
         except RestoreError as exc:
             _warn(str(exc))
@@ -711,10 +901,16 @@ def cmd_restore_apply(args: argparse.Namespace) -> int:
 
         config_repo = ConfigRepo(paths.configs_git_dir)
 
+        try:
+            provider = _provider_from_flag(ctx, args.use_env_credentials)
+        except CredentialStoreUnavailable as exc:
+            _warn(str(exc))
+            return 1
+
         print(f"refreshing {device.name}…", file=sys.stderr)
         try:
             current_text = _refresh_current_config(
-                device, ctx, profiles, config_repo,
+                device, ctx, profiles, config_repo, provider,
             )
         except RestoreError as exc:
             _warn(str(exc))
@@ -743,7 +939,12 @@ def cmd_restore_apply(args: argparse.Namespace) -> int:
             )
             return 1
 
-        credentials = read_credentials(prompt_device=device.name)
+        try:
+            credentials = resolve_credentials(device, provider)
+        except CredentialNotFound as exc:
+            _warn(str(exc))
+            return 1
+
         try:
             outcome = apply_restore(
                 plan, args.confirm, args.ack or [], credentials,
@@ -819,6 +1020,15 @@ def cmd_restore_resolve(args: argparse.Namespace) -> int:
 
 # ── Argparse wiring ───────────────────────────────────────────────────────
 
+def _add_use_env_flag(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--use-env-credentials",
+        action="store_true",
+        help="Use TIDEMARK_USER / TIDEMARK_PASS (or prompt) instead of the "
+             "credential store for this command.",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tidemark",
@@ -849,6 +1059,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_b = sub.add_parser("backup", help="Back up one or all devices.")
     p_b.add_argument("--all", action="store_true")
     p_b.add_argument("--device")
+    _add_use_env_flag(p_b)
     p_b.set_defaults(func=cmd_backup)
 
     p_h = sub.add_parser("history", help="Recent runs for a device.")
@@ -879,10 +1090,28 @@ def _build_parser() -> argparse.ArgumentParser:
         func=cmd_credentials_change_passphrase)
     c_sub.add_parser("reindex").set_defaults(func=cmd_credentials_reindex)
 
+    p_set = c_sub.add_parser("set", help="Add or replace a credential ref.")
+    p_set.add_argument("ref")
+    p_set.add_argument("--username", help="Username (prompted if not given).")
+    p_set.set_defaults(func=cmd_credentials_set)
+
+    c_sub.add_parser("list", help="List ref names from the index.").set_defaults(
+        func=cmd_credentials_list)
+
+    p_del = c_sub.add_parser("delete", help="Delete a credential ref.")
+    p_del.add_argument("ref")
+    p_del.set_defaults(func=cmd_credentials_delete)
+
+    c_sub.add_parser(
+        "check",
+        help="Verify every device's ref resolves (the authority; `list` is a hint).",
+    ).set_defaults(func=cmd_credentials_check)
+
     p_rp = sub.add_parser("restore-plan", help="Refresh and compute a restore plan.")
     p_rp.add_argument("device")
     p_rp.add_argument("--snapshot", type=int)
     p_rp.add_argument("--allow-removals", action="store_true")
+    _add_use_env_flag(p_rp)
     p_rp.set_defaults(func=cmd_restore_plan)
 
     p_ra = sub.add_parser("restore-apply", help="Refresh, plan, and apply (gated by ALLOW_RESTORE).")
@@ -895,6 +1124,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ra.add_argument(
         "--acknowledge-unverified", action="append", type=int, default=[],
     )
+    _add_use_env_flag(p_ra)
     p_ra.set_defaults(func=cmd_restore_apply)
 
     p_rr = sub.add_parser(
