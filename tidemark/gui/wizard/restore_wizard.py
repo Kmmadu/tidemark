@@ -18,6 +18,12 @@ The wizard never applies without a matching token and acknowledgements, and
 never saves startup-config without verifying the post-state first
 (``apply_restore`` enforces this).
 
+M3.1-4 C2:
+- ``RestoreWizard`` accepts a ``CredentialProvider``. ``_start_restore``
+  resolves credentials per device via ``resolve_credentials`` when a
+  provider is given. When ``provider`` is ``None`` (demo mode, tests) it
+  falls back to ``read_credentials``.
+
 While a restore is running, ``reject()`` and ``closeEvent`` are no-ops and
 Back/Cancel are disabled. Killing the process mid-apply is not prevented
 by the UI — the recovery path is the pre-restore snapshot plus the
@@ -40,7 +46,12 @@ from PySide6.QtWidgets import (
     QWizardPage,
 )
 
-from tidemark.core.credentials import read_credentials
+from tidemark.core.credentials import (
+    CredentialNotFound,
+    CredentialProvider,
+    read_credentials,
+    resolve_credentials,
+)
 from tidemark.core.engine import BackupRunner
 from tidemark.core.models import Device
 from tidemark.core.profiles import ProfileRegistry
@@ -132,7 +143,6 @@ class _PlanPage(QWizardPage):
         self._unverified_ack.clear()
 
     def start_refresh(self) -> None:
-        """Refresh the running config, then build the plan."""
         self._clear_checks()
         self._holder.pop("plan", None)
         self._refresh_pending = True
@@ -315,13 +325,22 @@ def _render_plan(plan) -> str:  # noqa: ANN001 - RestorePlan without import cycl
 # ── Wizard ─────────────────────────────────────────────────────────────────
 
 class RestoreWizard(QWizard):
-    def __init__(self, db: Database, paths: Paths, device: Device,
-                 runner: BackupRunner, parent=None) -> None:
+    def __init__(
+        self,
+        db: Database,
+        paths: Paths,
+        device: Device,
+        runner: BackupRunner,
+        *,
+        provider: CredentialProvider | None = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._db = db
         self._paths = paths
         self._device = device
         self._runner = runner
+        self._provider = provider
         self._holder: dict = {}
         self._restore_worker: RestoreWorker | None = None
         self._restore_running: bool = False
@@ -427,7 +446,19 @@ class RestoreWizard(QWizard):
         typed_token = self._confirm_page._typed.text()
         acknowledged = self._plan_page.acknowledged()
         acknowledged_unverified = self._plan_page.acknowledged_unverified_ids()
-        credentials = read_credentials(prompt_device=self._device.name)
+
+        # Resolve credentials: via the provider when one is available
+        # (production), else via read_credentials() as a last resort
+        # (demo mode and tests that pass provider=None).
+        if self._provider is not None:
+            try:
+                credentials = resolve_credentials(self._device, self._provider)
+            except CredentialNotFound as exc:
+                self._result_label.setText(str(exc))
+                return
+        else:
+            credentials = read_credentials(prompt_device=self._device.name)
+
         config_repo = ConfigRepo(self._paths.configs_git_dir)
 
         worker = RestoreWorker(
@@ -454,10 +485,6 @@ class RestoreWizard(QWizard):
         self._result_label.setText(f"Restore finished: {outcome.value}")
 
     def _on_worker_failed(self, message: str) -> None:
-        # The worker emits str(exc). We can't inspect the type here, so
-        # classify by message prefix — but only for the two exceptions we
-        # want to give a specific hint for. Everything else uses the
-        # generic message.
         if "could not fetch live configuration" in message:
             self._result_label.setText(
                 f"Restore could not read {self._device.name}'s running "

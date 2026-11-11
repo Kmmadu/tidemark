@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import signal
 import sys
 
@@ -14,6 +16,8 @@ from tidemark.store.db import Database, migrate
 from tidemark.store.git_repo import ConfigRepo
 from tidemark.store.paths import default_paths
 
+logger = logging.getLogger(__name__)
+
 
 def _install_signal_handlers(app: QApplication) -> None:
     """Route SIGINT/SIGTERM through ``app.quit()`` so the window's own
@@ -25,9 +29,61 @@ def _install_signal_handlers(app: QApplication) -> None:
         try:
             signal.signal(sig, _quit)
         except (ValueError, OSError):
-            # Signal handlers can only be installed on the main thread,
-            # and not for every signal in every environment.
             pass
+
+
+def _build_provider(paths, db):
+    """Return the credential provider for the GUI.
+
+    Priority:
+
+    1. If TIDEMARK_USER and TIDEMARK_PASS are both set in the environment,
+       use a StaticCredentialProvider wrapping them. This is the GUI's
+       equivalent of the CLI's `--use-env-credentials`, since the GUI has
+       no flag.
+    2. Otherwise, open the store and use it as the provider. If the store
+       cannot be opened (no keyring backend, or the file store is locked
+       with no passphrase available), print a clear message and return
+       None. The caller exits — better than silently degrading.
+    """
+    from tidemark.core.credentials import (
+        Credentials,
+        StaticCredentialProvider,
+    )
+
+    env_user = os.getenv("TIDEMARK_USER")
+    env_pass = os.getenv("TIDEMARK_PASS")
+    if env_user and env_pass:
+        logger.info("using env credentials from TIDEMARK_USER/TIDEMARK_PASS")
+        return StaticCredentialProvider(Credentials(env_user, env_pass))
+
+    from tidemark.store.credentials import (
+        CredentialStoreFactory,
+        CredentialStoreUnavailable,
+        InteractivePassphraseProvider,
+        passphrase_provider_from_env,
+    )
+
+    factory = CredentialStoreFactory(paths.config_dir, db)
+    provider = passphrase_provider_from_env()
+    if provider is None:
+        # The GUI can prompt if the process has a tty (it usually does,
+        # since the user launched `tidemark-gui` from a terminal).
+        provider = InteractivePassphraseProvider()
+    try:
+        store = factory.open(passphrase_provider=provider)
+    except CredentialStoreUnavailable as exc:
+        logger.error("credential store unavailable: %s", exc)
+        print(f"[tidemark-gui] credential store unavailable: {exc}", file=sys.stderr)
+        print(
+            "[tidemark-gui] To run the GUI now, either:\n"
+            "  * set TIDEMARK_USER and TIDEMARK_PASS in your shell, or\n"
+            "  * run `tidemark credentials status` to see what's configured.",
+            file=sys.stderr,
+        )
+        return None
+    # CredentialStore satisfies CredentialProvider structurally.
+    return store
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,12 +93,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"tidemark-gui {__version__}")
         return 0
 
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "WARNING"),
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+
     demo = "--demo" in argv
 
     if demo:
         from tidemark.gui import demo as demo_mod
         db, _repo, runner = demo_mod.make_context()
         paths = default_paths()
+        provider = None  # unused in demo mode
     else:
         paths = default_paths()
         paths.ensure_dirs()
@@ -50,21 +112,17 @@ def main(argv: list[str] | None = None) -> int:
         migrate(db)
         ConfigRepo(paths.configs_git_dir)
 
-        # Interim (M3.1-4 B): env-credentials wrapped in a
-        # StaticCredentialProvider. Part C wires the store provider and
-        # honours a --use-env-credentials flag.
-        from tidemark.core.credentials import (
-            StaticCredentialProvider,
-            read_credentials,
-        )
+        provider = _build_provider(paths, db)
+        if provider is None:
+            # _build_provider already printed the reason.
+            return 1
+
         from tidemark.core.engine import DirectBackupRunner
         from tidemark.core.profiles import ProfileRegistry
         from tidemark.store.repositories import DeviceRepo
 
         devices = DeviceRepo(db).list(enabled_only=True)
         profiles = ProfileRegistry(user_profiles_dir=paths.user_profiles_dir)
-        env_credentials = read_credentials(prompt_device="tidemark-gui")
-        provider = StaticCredentialProvider(env_credentials)
         runner = DirectBackupRunner(
             devices, profiles, provider, max_workers=5,
         )
@@ -76,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _install_signal_handlers(app)
 
-    window = MainWindow(db, paths, runner, demo=demo)
+    window = MainWindow(db, paths, runner, provider=provider, demo=demo)
     window.show()
     return app.exec()
 

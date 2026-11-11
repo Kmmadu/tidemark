@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tidemark.core.credentials import CredentialProvider
 from tidemark.core.engine import BackupRunner
 from tidemark.gui.pages.dashboard import DashboardPage
 from tidemark.gui.pages.devices import DevicesPage
@@ -24,8 +25,15 @@ from tidemark.store.paths import Paths
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, db: Database, paths: Paths, runner: BackupRunner,
-                 demo: bool = False) -> None:
+    def __init__(
+        self,
+        db: Database,
+        paths: Paths,
+        runner: BackupRunner,
+        *,
+        provider: CredentialProvider | None = None,
+        demo: bool = False,
+    ) -> None:
         super().__init__()
         title = "Tidemark"
         if demo:
@@ -36,6 +44,7 @@ class MainWindow(QMainWindow):
         self._db = db
         self._paths = paths
         self._runner = runner
+        self._provider = provider
 
         # Sidebar
         self._sidebar = QListWidget()
@@ -49,7 +58,7 @@ class MainWindow(QMainWindow):
         self._stack = QStackedWidget()
         self._dashboard = DashboardPage(db, runner)
         self._devices = DevicesPage(db, runner)
-        self._history = HistoryPage(db, paths, runner)
+        self._history = HistoryPage(db, paths, runner, provider=provider)
         self._settings = SettingsPage(db, paths)
         for page in (self._dashboard, self._devices, self._history, self._settings):
             self._stack.addWidget(page)
@@ -100,13 +109,6 @@ class MainWindow(QMainWindow):
         self._dashboard._on_backup_all()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
-        """Block quit while any wizard is mid-apply.
-
-        The wizard's own ``closeEvent`` already blocks its own close; this
-        guard also stops the parent window from being torn down while a
-        child wizard is running an ``apply_restore`` — a torn-down wizard
-        would release the SSH connection mid ``write memory``.
-        """
         for w in self.findChildren(RestoreWizard):
             if getattr(w, "_restore_running", False):
                 event.ignore()

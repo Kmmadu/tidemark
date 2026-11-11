@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tidemark.core.credentials import CredentialProvider
 from tidemark.core.engine import BackupRunner
 from tidemark.core.redact import redact_lines
 from tidemark.gui.models.snapshot_model import SnapshotTableModel
@@ -30,11 +31,19 @@ from tidemark.store.repositories import DeviceRepo, SnapshotRepo
 
 
 class HistoryPage(QWidget):
-    def __init__(self, db: Database, paths: Paths, runner: BackupRunner) -> None:
+    def __init__(
+        self,
+        db: Database,
+        paths: Paths,
+        runner: BackupRunner,
+        *,
+        provider: CredentialProvider | None = None,
+    ) -> None:
         super().__init__()
         self._db = db
         self._paths = paths
         self._runner = runner
+        self._provider = provider
         self._config_repo = ConfigRepo(paths.configs_git_dir)
 
         title = QLabel("History")
@@ -152,7 +161,6 @@ class HistoryPage(QWidget):
             return ""
 
     def _previous_snapshot_of(self, snap):  # noqa: ANN001, ANN201
-        """Return the snapshot immediately older than ``snap`` for the same device."""
         snaps = SnapshotRepo(self._db).list_for_device(snap.device_id, limit=200)
         idx = next((i for i, s in enumerate(snaps) if s.id == snap.id), None)
         if idx is None or idx + 1 >= len(snaps):
@@ -183,8 +191,6 @@ class HistoryPage(QWidget):
         )
 
     def _on_diff_prev(self) -> None:
-        # Keep the button as a shortcut; selecting a snapshot already
-        # populates the diff tab. The button now switches to the Diff tab.
         self._on_snapshot_selected()
         self._tabs.setCurrentWidget(self._diff_viewer)
 
@@ -195,6 +201,11 @@ class HistoryPage(QWidget):
         device = DeviceRepo(self._db).get_by_id(snap.device_id)
         if device is None:
             return
-        wizard = RestoreWizard(self._db, self._paths, device, self)
+        # `provider` is passed through; the wizard uses it to resolve
+        # credentials per device at apply time.
+        wizard = RestoreWizard(
+            self._db, self._paths, device, self._runner,
+            provider=self._provider, parent=self,
+        )
         wizard.exec()
         self.refresh()

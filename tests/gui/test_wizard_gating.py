@@ -44,18 +44,16 @@ def _seeded(tmp_path: Path):
             )
     paths = Paths(config_dir=tmp_path, data_dir=tmp_path, state_dir=tmp_path)
     paths.ensure_dirs()
-    runner = DirectBackupRunner(
-        [device], ProfileRegistry(),
-        StaticCredentialProvider(Credentials("u", "p")),
-    )
-    return db, paths, device, runner
+    provider = StaticCredentialProvider(Credentials("u", "p"))
+    runner = DirectBackupRunner([device], ProfileRegistry(), provider)
+    return db, paths, device, runner, provider
 
 
 def test_confirm_page_requires_exact_token(tmp_path: Path, qapp) -> None:
-    db, paths, device, runner = _seeded(tmp_path)
-    wizard = RestoreWizard(db, paths, device, runner)
+    db, paths, device, runner, provider = _seeded(tmp_path)
+    wizard = RestoreWizard(db, paths, device, runner, provider=provider)
 
-    wizard._holder["_snap_id"] = (  # noqa: SLF001 - test introspection
+    wizard._holder["_snap_id"] = (  # noqa: SLF001
         __import__("tidemark.store.repositories", fromlist=["SnapshotRepo"])
         .SnapshotRepo(db).list_for_device(device.id)[-1].id
     )
@@ -65,7 +63,6 @@ def test_confirm_page_requires_exact_token(tmp_path: Path, qapp) -> None:
         wizard._plan_page.start_refresh()  # noqa: SLF001
         from PySide6.QtCore import QCoreApplication
         QCoreApplication.processEvents()
-        # Wait for the worker: poll for _refresh_pending going False.
         for _ in range(100):
             QCoreApplication.processEvents()
             if not wizard._plan_page._refresh_pending:  # noqa: SLF001
