@@ -69,7 +69,7 @@ import keyring
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from tidemark.core.credentials import CredentialNotFound
+from tidemark.core.credentials import CredentialNotFound, Credentials
 from tidemark.store.db import Database
 
 logger = logging.getLogger(__name__)
@@ -110,6 +110,14 @@ def _validate_ref(ref: str) -> None:
 # ── Protocol and payloads ──────────────────────────────────────────────────
 
 class CredentialStore(Protocol):
+    """Storage interface. Returns ``(username, password)`` tuples.
+
+    This is NOT a ``CredentialProvider``. ``CredentialProvider.get`` returns
+    ``Credentials | None``; this Protocol's ``get`` returns a tuple. To use
+    a store where a provider is expected, wrap it in
+    :class:`StoreCredentialProvider`.
+    """
+
     kind: str
 
     def get(self, ref: str) -> tuple[str, str]:
@@ -481,6 +489,40 @@ class EncryptedFileStore:
     def invalidate_cache(self) -> None:
         """Public entry point so callers can drop the cached key."""
         self._invalidate_cache()
+
+
+# ── Adapter: CredentialStore -> CredentialProvider ─────────────────────────
+
+class StoreCredentialProvider:
+    """Adapt a ``CredentialStore`` to the ``CredentialProvider`` Protocol.
+
+    ``CredentialStore.get`` returns ``tuple[str, str]``; the provider
+    Protocol requires ``Credentials | None``. They are not interchangeable.
+    This adapter is the only correct bridge: pass the adapter wherever a
+    provider is expected, never the store itself.
+
+    Only ``CredentialNotFound`` becomes ``None``. ``WrongPassphrase``,
+    ``CredentialStoreLocked`` and every other ``CredentialStoreError``
+    propagate unchanged, so the GUI can prompt (M3.1-4h) instead of treating
+    an unlock failure as a missing ref.
+    """
+
+    def __init__(self, store: CredentialStore) -> None:
+        self._store = store
+
+    @property
+    def kind(self) -> str:
+        return self._store.kind
+
+    def get(self, ref: str) -> Credentials | None:
+        try:
+            username, password = self._store.get(ref)
+        except CredentialNotFound:
+            return None
+        return Credentials(username=username, password=password)
+
+    def __repr__(self) -> str:  # pragma: no cover - defensive
+        return f"StoreCredentialProvider(store_kind={self._store.kind!r})"
 
 
 # ── Factory ────────────────────────────────────────────────────────────────

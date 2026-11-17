@@ -9,8 +9,11 @@ raise and catch it without a dependency loop. ``tidemark.store.credentials``
 re-exports it.
 
 ``CredentialProvider`` is a minimal Protocol — ``get(ref) -> Credentials | None``.
-The store's ``CredentialStore`` satisfies it structurally; ``StaticCredentialProvider``
-is a trivial fixed-credentials provider for ``--use-env-credentials`` and tests.
+The store's ``CredentialStore`` does NOT satisfy it structurally (its ``get``
+returns a tuple); wrap a store in
+``tidemark.store.credentials.StoreCredentialProvider`` before passing it as a
+provider. ``StaticCredentialProvider`` is a trivial fixed-credentials
+provider for ``--use-env-credentials`` and tests.
 
 TEMPORARY: ``read_credentials()`` reads ``TIDEMARK_USER`` / ``TIDEMARK_PASS``
 from the environment or prompts via getpass. It is only used by the CLI's
@@ -68,9 +71,9 @@ class Credentials:
 class CredentialProvider(Protocol):
     """Minimal interface for credential lookup by ref name.
 
-    The store's ``CredentialStore`` satisfies this structurally. ``get``
-    returns ``None`` when the ref is absent — callers convert that to
-    ``CredentialNotFound`` via :func:`resolve_credentials`.
+    Returns ``None`` when the ref is absent — callers convert that to
+    ``CredentialNotFound`` via :func:`resolve_credentials`. A store must be
+    wrapped in ``StoreCredentialProvider`` to satisfy this Protocol.
     """
 
     def get(self, ref: str) -> Credentials | None: ...

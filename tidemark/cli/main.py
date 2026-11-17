@@ -32,7 +32,9 @@ Credentials
 ───────────
 By default `backup`, `restore-plan` and `restore-apply` resolve each
 device's `credential_ref` through the configured `CredentialStore`
-(keyring or encrypted file). `--use-env-credentials` opts into the
+(keyring or encrypted file), wrapped in ``StoreCredentialProvider`` so
+``resolve_credentials`` receives ``Credentials``, not a tuple.
+`--use-env-credentials` opts into the
 legacy `TIDEMARK_USER` / `TIDEMARK_PASS` (or getpass) path instead,
 wrapped in a `StaticCredentialProvider`.
 
@@ -85,6 +87,7 @@ from tidemark.store.credentials import (
     EncryptedFileStore,
     InteractivePassphraseProvider,
     KeyringStore,
+    StoreCredentialProvider,
     WrongPassphrase,
     passphrase_provider_from_env,
     probe_keyring,
@@ -186,8 +189,8 @@ def _require_restore_allowed() -> bool:
 def _provider_from_flag(ctx: _Context, use_env: bool) -> CredentialProvider:
     """Return the credential provider for this invocation.
 
-    Default: the store's provider (KeyringStore or EncryptedFileStore,
-    which both satisfy CredentialProvider structurally).
+    Default: the store wrapped in ``StoreCredentialProvider`` — the store's
+    own ``get`` returns a tuple and does not satisfy ``CredentialProvider``.
     With `use_env=True`: a StaticCredentialProvider wrapping env/getpass.
 
     Raises CredentialStoreUnavailable if the store cannot be opened and
@@ -196,7 +199,7 @@ def _provider_from_flag(ctx: _Context, use_env: bool) -> CredentialProvider:
     if use_env:
         return StaticCredentialProvider(read_credentials())
     store = ctx.open_credential_store()
-    return store  # CredentialStore satisfies CredentialProvider structurally
+    return StoreCredentialProvider(store)
 
 
 # ── Commands: init / device / backup / history / diff / import-yaml ───────

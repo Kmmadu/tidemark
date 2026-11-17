@@ -50,3 +50,42 @@ def fake_connect_handler() -> Iterator[type]:
             return None
 
     yield Fake
+
+
+@pytest.fixture
+def in_memory_keyring() -> Iterator[None]:
+    """Install an in-memory ``keyring`` backend for the duration of a test.
+
+    The class name must NOT contain ``fail`` or ``null``: ``probe_keyring``
+    rejects those names as unusable. ``MemoryKeyring`` is safe.
+
+    Restores the previous backend afterwards, including when the test raises.
+    """
+    import keyring
+    from keyring.backend import KeyringBackend
+
+    class MemoryKeyring(KeyringBackend):
+        priority = 1  # type: ignore[assignment]
+
+        def __init__(self) -> None:
+            self._store: dict[tuple[str, str], str] = {}
+
+        def get_password(self, service: str, username: str) -> str | None:
+            return self._store.get((service, username))
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            self._store[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            if (service, username) not in self._store:
+                raise keyring.errors.PasswordDeleteError(
+                    f"no such entry {service!r}/{username!r}"
+                )
+            del self._store[(service, username)]
+
+    previous = keyring.get_keyring()
+    keyring.set_keyring(MemoryKeyring())
+    try:
+        yield
+    finally:
+        keyring.set_keyring(previous)

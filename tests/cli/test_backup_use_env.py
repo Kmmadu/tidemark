@@ -63,7 +63,12 @@ def passfile(tmp_path: Path) -> Path:
 
 
 def test_backup_with_missing_ref_fails(xdg: Path, passfile: Path) -> None:
-    """No store entry for the device's ref → FAILED with a clear message."""
+    """No store entry for the device's ref → FAILED with a clear message.
+
+    The store's own ``get`` returns ``(username, password)``; the provider
+    resolution path lives at ``resolve_credentials`` and produces the
+    "no default credential configured" message. That is what reaches stdout.
+    """
     env = _env(xdg, passfile)
     _run(["init"], env)
     _run(["device", "add", "core", "--host", "127.0.0.1", "--port", "1",
@@ -72,7 +77,7 @@ def test_backup_with_missing_ref_fails(xdg: Path, passfile: Path) -> None:
     # before any network work.
     r = _run(["backup", "--device", "core"], env)
     assert r.returncode == 1
-    assert "credential ref 'default' not found" in r.stdout
+    assert "no default credential configured" in r.stdout
 
 
 def test_backup_with_use_env_credentials_bypasses_store(
@@ -91,7 +96,6 @@ def test_backup_with_use_env_credentials_bypasses_store(
     # The device is unreachable, so the run fails — but the credentials
     # path was the env path, not the store path. The distinction is the
     # error: env path reaches the network attempt, store path would have
-    # failed with "credential ref 'default' not found".
+    # failed with "no default credential configured".
     assert r.returncode == 1
-    assert "credential ref 'default' not found" not in r.stdout
-    assert "no default credential" not in r.stdout
+    assert "no default credential configured" not in r.stdout

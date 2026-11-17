@@ -24,6 +24,12 @@ M3.1-4 C2:
   provider is given. When ``provider`` is ``None`` (demo mode, tests) it
   falls back to ``read_credentials``.
 
+M3.1-4d:
+- ``_start_restore`` also catches ``CredentialStoreError`` (WrongPassphrase,
+  CredentialStoreLocked, CredentialStoreUnavailable) and shows the message
+  in the result label instead of crashing the GUI thread. Unlock UX is
+  M3.1-4h.
+
 While a restore is running, ``reject()`` and ``closeEvent`` are no-ops and
 Back/Cancel are disabled. Killing the process mid-apply is not prevented
 by the UI — the recovery path is the pre-restore snapshot plus the
@@ -65,6 +71,7 @@ from tidemark.core.restore import (
 from tidemark.core.restore_risk_ios import Severity
 from tidemark.gui.workers.backup_worker import BackupWorker
 from tidemark.gui.workers.restore_worker import RestoreWorker
+from tidemark.store.credentials import CredentialStoreError
 from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
 from tidemark.store.paths import Paths
@@ -454,6 +461,12 @@ class RestoreWizard(QWizard):
             try:
                 credentials = resolve_credentials(self._device, self._provider)
             except CredentialNotFound as exc:
+                self._result_label.setText(str(exc))
+                return
+            except CredentialStoreError as exc:
+                # WrongPassphrase, CredentialStoreLocked, CredentialStoreUnavailable,
+                # or any other store-side failure. Show it on the result label;
+                # do not crash the GUI thread. Unlock UX is M3.1-4h.
                 self._result_label.setText(str(exc))
                 return
         else:
