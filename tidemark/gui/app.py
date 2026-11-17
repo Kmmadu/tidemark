@@ -41,10 +41,13 @@ def _build_provider(paths, db):
        use a StaticCredentialProvider wrapping them. This is the GUI's
        equivalent of the CLI's `--use-env-credentials`, since the GUI has
        no flag.
-    2. Otherwise, open the store and use it as the provider. If the store
-       cannot be opened (no keyring backend, or the file store is locked
-       with no passphrase available), print a clear message and return
-       None. The caller exits — better than silently degrading.
+    2. Otherwise, open the store and wrap it in ``StoreCredentialProvider``.
+       The store's own ``get`` returns a tuple and does not satisfy
+       ``CredentialProvider``; the adapter is the only correct bridge.
+       If the store cannot be opened (no keyring backend, or the file
+       store is locked with no passphrase available), print a clear
+       message and return None. The caller exits — better than silently
+       degrading.
     """
     from tidemark.core.credentials import (
         Credentials,
@@ -61,6 +64,7 @@ def _build_provider(paths, db):
         CredentialStoreFactory,
         CredentialStoreUnavailable,
         InteractivePassphraseProvider,
+        StoreCredentialProvider,
         passphrase_provider_from_env,
     )
 
@@ -82,8 +86,7 @@ def _build_provider(paths, db):
             file=sys.stderr,
         )
         return None
-    # CredentialStore satisfies CredentialProvider structurally.
-    return store
+    return StoreCredentialProvider(store)
 
 
 def main(argv: list[str] | None = None) -> int:

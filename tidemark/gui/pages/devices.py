@@ -28,10 +28,17 @@ from tidemark.store.repositories import DeviceRepo, RunRepo
 class DevicesPage(QWidget):
     started_backup = Signal()
 
-    def __init__(self, db: Database, runner: BackupRunner) -> None:
+    def __init__(
+        self,
+        db: Database,
+        runner: BackupRunner,
+        *,
+        tester: BackupRunner | None = None,
+    ) -> None:
         super().__init__()
         self._db = db
-        self._runner = runner
+        self._runner = runner            # persisting: Backup now
+        self._tester = tester if tester is not None else runner
 
         title = QLabel("Devices")
         title.setObjectName("title")
@@ -151,7 +158,8 @@ class DevicesPage(QWidget):
         device = self._selected_device()
         if device is None:
             return
-        worker = BackupWorker(self._runner, device)
+        # Tester: DirectBackupRunner. No snapshot is written.
+        worker = BackupWorker(self._tester, device)
         worker.finished_one.connect(
             lambda r: QMessageBox.information(
                 self, "Test connection",

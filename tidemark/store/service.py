@@ -20,6 +20,12 @@ M3.1:
 M3.1-5b step 2:
 - The whole backup operation is wrapped in a per-device lock so a concurrent
   restore cannot read a half-applied config.
+
+M3.1-4e:
+- ``record_failed_run`` centralises the "write a FAILED BackupRun row" path.
+  ``PersistingBackupRunner`` uses it when credentials cannot be resolved
+  (before any fetch). ``backup_and_persist`` uses it for FAILED results, so
+  there is exactly one place that writes a run row per outcome class.
 """
 
 from __future__ import annotations
@@ -45,6 +51,41 @@ from tidemark.store.locks import device_lock
 from tidemark.store.repositories import RunRepo, SettingsRepo, SnapshotRepo
 
 logger = logging.getLogger(__name__)
+
+
+def record_failed_run(
+    db: Database,
+    device: Device,
+    *,
+    started_at_utc: datetime,
+    finished_at_utc: datetime,
+    error: str,
+) -> None:
+    """Write a FAILED ``BackupRun`` row for ``device``.
+
+    Used by :func:`backup_and_persist` for FAILED results, and by
+    :class:`~tidemark.store.runner.PersistingBackupRunner` for the
+    pre-fetch ``CredentialNotFound`` case (where ``backup_and_persist`` is
+    never reached). This is the single place a FAILED run row is written,
+    so a future change to run bookkeeping only happens here.
+    """
+    if device.id is None:
+        # Nothing to record against; the caller is doing something wrong.
+        logger.warning(
+            "record_failed_run called with device.id None for %s",
+            device.display_name(),
+        )
+        return
+    RunRepo(db).add(
+        BackupRun(
+            device_id=device.id,
+            started_at_utc=started_at_utc,
+            finished_at_utc=finished_at_utc,
+            status=RunStatus.FAILED,
+            error=error,
+            snapshot_id=None,
+        )
+    )
 
 
 def backup_and_persist(
@@ -84,6 +125,17 @@ def backup_and_persist(
             previous_text=previous_text,
             retries=retries,
         )
+
+        # FAILED result: one code path writes the run row.
+        if result.status is RunStatus.FAILED:
+            record_failed_run(
+                db,
+                device,
+                started_at_utc=result.started_at_utc,
+                finished_at_utc=result.finished_at_utc or datetime.now(UTC),
+                error=result.error or "unknown error",
+            )
+            return result
 
         snapshot_id: int | None = None
         if result.status in (RunStatus.SUCCESS, RunStatus.UNCHANGED) and result.sha256:

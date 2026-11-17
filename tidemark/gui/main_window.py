@@ -31,6 +31,7 @@ class MainWindow(QMainWindow):
         paths: Paths,
         runner: BackupRunner,
         *,
+        tester: BackupRunner | None = None,
         provider: CredentialProvider | None = None,
         demo: bool = False,
     ) -> None:
@@ -43,7 +44,8 @@ class MainWindow(QMainWindow):
 
         self._db = db
         self._paths = paths
-        self._runner = runner
+        self._runner = runner                # persisting: Backup now/all
+        self._tester = tester if tester is not None else runner
         self._provider = provider
 
         # Sidebar
@@ -57,7 +59,7 @@ class MainWindow(QMainWindow):
         # Pages
         self._stack = QStackedWidget()
         self._dashboard = DashboardPage(db, runner)
-        self._devices = DevicesPage(db, runner)
+        self._devices = DevicesPage(db, runner, tester=self._tester)
         self._history = HistoryPage(db, paths, runner, provider=provider)
         self._settings = SettingsPage(db, paths)
         for page in (self._dashboard, self._devices, self._history, self._settings):
