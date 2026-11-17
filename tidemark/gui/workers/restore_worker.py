@@ -12,12 +12,19 @@ therefore disables Back/Cancel while the worker is running.
 M3.1-5: ``acknowledge_unverified_ids`` is passed through to ``apply_restore``
 so the wizard can express "I have inspected this device after a prior
 unverified attempt."
+
+M3.1-4f: ``state_dir`` is passed through to ``apply_restore`` — it is a
+required keyword-only argument there, and forgetting it raised ``TypeError``
+before any SSH happened (F3). ``DeviceLockedError`` is caught explicitly
+and reported as "device busy", because it is not a ``RestoreError`` and
+would otherwise be reported as "unexpected error".
 """
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
@@ -25,6 +32,7 @@ from tidemark.core.credentials import Credentials
 from tidemark.core.restore import RestoreError, RestorePlan, apply_restore
 from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
+from tidemark.store.locks import DeviceLockedError
 from tidemark.store.restore_attempts import AttemptOutcome
 
 
@@ -56,6 +64,7 @@ class RestoreWorker(QObject):
         db: Database,
         config_repo: ConfigRepo,
         *,
+        state_dir: Path,
         acknowledge_unverified_ids: list[int] | None = None,
     ) -> None:
         super().__init__()
@@ -65,6 +74,7 @@ class RestoreWorker(QObject):
         self._credentials = credentials
         self._db = db
         self._config_repo = config_repo
+        self._state_dir = state_dir
         self._acknowledge_unverified_ids = acknowledge_unverified_ids or []
         self._cancel = threading.Event()
         self._signals = _Signals()
@@ -99,10 +109,17 @@ class RestoreWorker(QObject):
                     self._credentials,
                     self._db,
                     self._config_repo,
+                    state_dir=self._state_dir,
                     acknowledge_unverified_ids=self._acknowledge_unverified_ids,
                     on_progress=self._signals.progress.emit,
                 )
                 self._signals.finished.emit(outcome)
+            except DeviceLockedError as exc:
+                # Device busy: the lock was never taken, so no attempt row
+                # was written and no SSH happened. This is not a
+                # RestoreError; catch it before the generic handler so the
+                # message is honest ("busy" vs "unexpected error").
+                self._signals.failed.emit(f"device busy: {exc}")
             except RestoreError as exc:
                 self._signals.failed.emit(str(exc))
             except Exception as exc:  # noqa: BLE001
