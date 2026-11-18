@@ -259,9 +259,10 @@ def test_run_one_busy_returns_failed_without_run_row(tmp_path: Path) -> None:
 
 # ── run_all: skips disabled, stable order, includes late-added device ─────
 
-def test_run_all_skips_disabled_and_returns_in_device_source_order(
-    tmp_path: Path,
-) -> None:
+def test_run_all_skips_disabled_and_returns_enabled_only(tmp_path: Path) -> None:
+    """Disabled devices are filtered out before dispatch and produce no
+    result. Returned order matches ``device_source`` order minus disabled.
+    """
     db, paths, repo, devices = _setup(tmp_path, ["r1", "r2", "r3"])
     _set_enabled(db, "r2", False)
     _set_host(db, "r1", "10.0.0.1")
@@ -271,28 +272,60 @@ def test_run_all_skips_disabled_and_returns_in_device_source_order(
     provider = _provider(db, tmp_path)
     runner = PersistingBackupRunner(
         db, repo, ProfileRegistry(), provider, paths.state_dir,
-        lambda: DeviceRepo(db).list(),  # unfiltered on purpose; run_all skips
+        lambda: DeviceRepo(db).list(),  # unfiltered on purpose; run_all filters
     )
 
     stub = _StubConnect({
         "10.0.0.1": _config("r1"),
-        # No entry for 10.0.0.2 or 10.0.0.3 — r2 must not be attempted,
-        # and r3 will fail on "output shorter than min_length (0 < 200)"
-        # which we do NOT want to be the test's focus, so give it a config.
         "10.0.0.3": _config("r3"),
     })
 
     with patch.object(driver_mod, "ConnectHandler", stub):
         results = runner.run_all()
 
-    assert [r.device.name for r in results] == ["r1", "r2", "r3"]
+    # r2 is disabled and produces no entry. r1, r3 are in order.
+    assert [r.device.name for r in results] == ["r1", "r3"]
     by_name = {r.device.name: r for r in results}
     assert by_name["r1"].status is RunStatus.SUCCESS
-    assert by_name["r2"].status is RunStatus.FAILED
-    assert (by_name["r2"].error or "").lower() == "disabled"
     assert by_name["r3"].status is RunStatus.SUCCESS
     # r2 was never connected to: only r1 and r3 dialled in.
     assert stub.calls == 2
+    # No run row for r2 either — it never entered the runner.
+    r2 = DeviceRepo(db).get_by_name("r2")
+    assert r2 is not None
+    assert RunRepo(db).list_for_device(r2.id, limit=10) == []
+
+
+def test_run_all_includes_device_added_after_construction(tmp_path: Path) -> None:
+    """F10: device_source is a live callable, so devices added after the
+    runner was constructed are seen on the next run_all.
+    """
+    db, paths, repo, devices = _setup(tmp_path, ["r1"])
+    _set_host(db, "r1", "10.0.0.1")
+
+    provider = _provider(db, tmp_path)
+    runner = PersistingBackupRunner(
+        db, repo, ProfileRegistry(), provider, paths.state_dir,
+        lambda: DeviceRepo(db).list(),  # live callable
+    )
+
+    # Add a second device AFTER the runner is constructed.
+    DeviceRepo(db).add(Device(
+        name="r2", host="10.0.0.2", port=22,
+        profile_id="cisco_ios", credential_ref="default",
+    ))
+
+    stub = _StubConnect({
+        "10.0.0.1": _config("r1"),
+        "10.0.0.2": _config("r2"),
+    })
+    with patch.object(driver_mod, "ConnectHandler", stub):
+        results = runner.run_all()
+
+    assert sorted(r.device.name for r in results) == ["r1", "r2"]
+    r2 = DeviceRepo(db).get_by_name("r2")
+    assert r2 is not None
+    assert len(SnapshotRepo(db).list_for_device(r2.id)) == 1
 
 
 # ── Git concurrency: 3 devices concurrently, all commit, no index race ────

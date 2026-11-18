@@ -18,8 +18,8 @@ The two callers the GUI passes to ``MainWindow`` are:
 M3.1-4e (F2, F10):
 - ``device_source`` is a callable returning the current ENABLED devices, so
   devices added, edited or enabled after construction are picked up.
-- ``run_all`` skips disabled devices (defence in depth; ``device_source``
-  is expected to filter already).
+- ``run_all`` filters disabled devices out of the list up front and
+  returns results for enabled devices only.
 - A ``CredentialNotFound`` produces a FAILED result AND a FAILED run row
   (via ``record_failed_run``), with no retry.
 - A busy device (``DeviceLockedError`` from ``backup_and_persist``) produces
@@ -27,6 +27,19 @@ M3.1-4e (F2, F10):
 - ``cancel_event`` is checked between devices. A device in progress is not
   interrupted; ``backup_and_persist`` is not asked to honour it today.
 - Results come back in ``device_source()`` order, not completion order.
+
+M3.1-4e-fix:
+- ``gui/app.py`` constructs both runners via ``build_runners`` and passes
+  ``tester=`` to ``MainWindow``. Without this, GUI Backup now / Backup all
+  used the tester path and never wrote snapshots, despite the 4e runner
+  existing.
+- ``run_all`` no longer returns a FAILED "disabled" result for disabled
+  devices; it filters them out before dispatch. This matches the contract
+  that ``device_source`` returns enabled devices and makes the disabled
+  case a non-event rather than a per-device failure.
+- Removed the redundant ``index_of`` dict and the production ``assert``
+  that guarded against a wiring bug. Under the new indexing every entry is
+  filled by construction; the trailing comprehension cannot drop an entry.
 
 Known limitation: ``backup_and_persist`` does not forward
 ``run_backup``'s ``on_progress`` callbacks, so the GUI only sees a start
@@ -171,11 +184,11 @@ class PersistingBackupRunner:
     ) -> list[BackupResult]:
         """Run every enabled device in parallel; return in ``device_source()``
         order. ``cancel_event`` is checked between devices; a device in
-        progress is allowed to finish."""
-        devices = list(self._device_source())
-        # Defence in depth: if the source is unfiltered, skip disabled here.
+        progress is allowed to finish. Disabled devices are filtered out
+        before dispatch and produce no result.
+        """
+        devices = [d for d in self._device_source() if d.enabled]
         results: list[BackupResult | None] = [None] * len(devices)
-        index_of: dict[int, int] = {}
 
         def _one(idx: int, device: Device) -> None:
             if cancel_event is not None and cancel_event.is_set():
@@ -186,16 +199,6 @@ class PersistingBackupRunner:
                     started_at_utc=now,
                     finished_at_utc=now,
                     error="cancelled",
-                )
-                return
-            if not device.enabled:
-                now = _now_utc()
-                results[idx] = BackupResult(
-                    device=device,
-                    status=RunStatus.FAILED,
-                    started_at_utc=now,
-                    finished_at_utc=now,
-                    error="disabled",
                 )
                 return
             try:
@@ -216,13 +219,14 @@ class PersistingBackupRunner:
                 )
 
         with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
-            futures = []
-            for idx, device in enumerate(devices):
-                index_of[id(device)] = idx
-                futures.append(pool.submit(_one, idx, device))
+            futures = [
+                pool.submit(_one, idx, device)
+                for idx, device in enumerate(devices)
+            ]
             for f in futures:
                 f.result()
 
-        # Every entry must have been filled; assert that to catch a wiring bug.
-        assert all(r is not None for r in results), "run_all: an entry was skipped"
+        # Every entry is filled by construction (both the cancel branch and
+        # the run branch set results[idx]). The comprehension below is a
+        # type-checker friendly copy; it drops nothing in practice.
         return [r for r in results if r is not None]  # type: ignore[misc]

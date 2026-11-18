@@ -71,8 +71,6 @@ def _build_provider(paths, db):
     factory = CredentialStoreFactory(paths.config_dir, db)
     provider = passphrase_provider_from_env()
     if provider is None:
-        # The GUI can prompt if the process has a tty (it usually does,
-        # since the user launched `tidemark-gui` from a terminal).
         provider = InteractivePassphraseProvider()
     try:
         store = factory.open(passphrase_provider=provider)
@@ -87,6 +85,39 @@ def _build_provider(paths, db):
         )
         return None
     return StoreCredentialProvider(store)
+
+
+def build_runners(paths, db, provider):
+    """Construct the two BackupRunners the GUI needs.
+
+    ``persisting`` writes snapshots via ``backup_and_persist``; it is what
+    Backup now / Backup all use. Its ``device_source`` is a live callable so
+    devices added, edited or enabled after this function returns are picked
+    up on the next ``run_all``.
+
+    ``tester`` does not write snapshots; it is what Test connection uses.
+    Its device list is read once here. The GUI's Test connection button
+    passes an explicit device to ``run_one``, so the list is not consulted
+    on that path.
+    """
+    from tidemark.core.engine import DirectBackupRunner
+    from tidemark.core.profiles import ProfileRegistry
+    from tidemark.store.repositories import DeviceRepo
+    from tidemark.store.runner import PersistingBackupRunner
+
+    config_repo = ConfigRepo(paths.configs_git_dir)
+    profiles = ProfileRegistry(user_profiles_dir=paths.user_profiles_dir)
+
+    persisting = PersistingBackupRunner(
+        db, config_repo, profiles, provider, paths.state_dir,
+        device_source=lambda: DeviceRepo(db).list(enabled_only=True),
+        max_workers=5,
+    )
+    tester = DirectBackupRunner(
+        DeviceRepo(db).list(enabled_only=True),
+        profiles, provider, max_workers=5,
+    )
+    return persisting, tester
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -108,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         db, _repo, runner = demo_mod.make_context()
         paths = default_paths()
         provider = None  # unused in demo mode
+        tester = runner
     else:
         paths = default_paths()
         paths.ensure_dirs()
@@ -120,15 +152,7 @@ def main(argv: list[str] | None = None) -> int:
             # _build_provider already printed the reason.
             return 1
 
-        from tidemark.core.engine import DirectBackupRunner
-        from tidemark.core.profiles import ProfileRegistry
-        from tidemark.store.repositories import DeviceRepo
-
-        devices = DeviceRepo(db).list(enabled_only=True)
-        profiles = ProfileRegistry(user_profiles_dir=paths.user_profiles_dir)
-        runner = DirectBackupRunner(
-            devices, profiles, provider, max_workers=5,
-        )
+        runner, tester = build_runners(paths, db, provider)
 
     app = QApplication(argv)
     app.setApplicationName("Tidemark")
@@ -137,7 +161,9 @@ def main(argv: list[str] | None = None) -> int:
 
     _install_signal_handlers(app)
 
-    window = MainWindow(db, paths, runner, provider=provider, demo=demo)
+    window = MainWindow(
+        db, paths, runner, tester=tester, provider=provider, demo=demo,
+    )
     window.show()
     return app.exec()
 
