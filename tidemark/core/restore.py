@@ -57,6 +57,14 @@ M3.1-4 A1:
 - ``ConnectHandler`` kwargs honour ``credentials.enable_secret`` when the
   profile requires enable, falling back to ``credentials.password`` for
   backward compatibility.
+
+M3.1-4g:
+- ``plan_restore`` refuses when ``current_text`` contains ``REDACTED_MARKER``.
+  This closes the case where an old raw snapshot is the target and the
+  refreshed current text is redacted: without this guard the plan would
+  compare raw lines against marker lines and produce nonsensical operations.
+  With ``store_raw=false`` the refreshed text is redacted, so restore is
+  unavailable — that is the intended behaviour, not a bug.
 """
 
 from __future__ import annotations
@@ -241,10 +249,21 @@ def plan_restore(
     obtained (typically ``backup_and_persist(...).normalised_text``). An
     empty or ``None`` value is refused: a plan without a current config
     cannot compute a plan hash and cannot be applied.
+
+    When ``current_text`` contains ``REDACTED_MARKER`` the plan is refused.
+    That happens when ``store_raw=false``; a redacted current config cannot
+    be compared against any target, raw or redacted.
     """
     if not current_text:
         raise RestoreError(
             "no current configuration available; take a backup first"
+        )
+
+    if contains_redaction_marker(current_text):
+        raise RestoreError(
+            "restore is unavailable while the refreshed configuration is "
+            "redacted. This happens when store_raw=false. Set store_raw=true, "
+            "take a fresh backup, and re-run restore-plan."
         )
 
     if profile.restore is RestoreMode.NONE:

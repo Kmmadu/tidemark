@@ -15,7 +15,8 @@ Rules (M2a):
 M3.1:
 - ``snapshots.is_redacted`` is set from ``store_raw`` at write time.
 - Refuse to save a snapshot whose normalised content already contains the
-  redaction marker.
+  redaction marker. (M3.1-4g: this check moved into ``run_backup`` so it
+  runs on the pre-redaction text; see below.)
 
 M3.1-5b step 2:
 - The whole backup operation is wrapped in a per-device lock so a concurrent
@@ -26,6 +27,25 @@ M3.1-4e:
   ``PersistingBackupRunner`` uses it when credentials cannot be resolved
   (before any fetch). ``backup_and_persist`` uses it for FAILED results, so
   there is exactly one place that writes a run row per outcome class.
+
+M3.1-4g:
+- When ``store_raw=false``, ``backup_and_persist`` passes ``redactor=redact_text``
+  to ``run_backup``. ``run_backup`` applies it after ``normalise``, before
+  hashing and diffing. The hash recorded in ``BackupResult.sha256`` is the
+  hash of the redacted text.
+- When ``store_raw=true`` the redactor is ``None`` and behaviour is
+  unchanged: raw backups are a faithful copy, never redacted, never refused
+  on marker grounds.
+- The marker check now lives in ``run_backup`` and runs only when a redactor
+  is supplied. The local check was removed; the pre-redaction text is only
+  available inside ``run_backup``.
+- When a **new** snapshot is written, the ``BackupRun`` status recorded is
+  ``SUCCESS`` regardless of ``result.status``. This matters when
+  ``store_raw`` is toggled true→false and the redacted text equals the
+  previous (unredacted) text: ``run_backup`` reports UNCHANGED, but a new
+  snapshot with ``is_redacted=True`` was written, so UNCHANGED would point
+  the run at the wrong snapshot. UNCHANGED-with-new-snapshot is recorded as
+  SUCCESS.
 """
 
 from __future__ import annotations
@@ -44,7 +64,7 @@ from tidemark.core.models import (
     Snapshot,
     VendorProfile,
 )
-from tidemark.core.redact import contains_redaction_marker
+from tidemark.core.redact import redact_text
 from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
 from tidemark.store.locks import device_lock
@@ -104,6 +124,11 @@ def backup_and_persist(
     The device lock is acquired for the whole operation. A backup that
     cannot get the lock raises ``DeviceLockedError`` — the caller reports
     "device busy" rather than reading a half-applied config.
+
+    On the ``store_raw=false`` path the result's ``sha256`` is the hash of
+    the redacted text, and the diff is between two redacted texts (both the
+    previous snapshot read from git and the current fetch). ``store_raw`` is
+    read once, inside the lock, before ``run_backup`` is called.
     """
     if device.id is None:
         raise ValueError("device.id is required; add the device to the repo first")
@@ -111,6 +136,13 @@ def backup_and_persist(
     with device_lock(state_dir, device.name):
         snapshot_repo = SnapshotRepo(db)
         run_repo = RunRepo(db)
+
+        # Read store_raw once inside the lock: it must be stable for the
+        # whole operation.
+        store_raw = (
+            SettingsRepo(db).get("store_raw") or "true"
+        ).lower() == "true"
+        redactor = None if store_raw else redact_text
 
         if previous_text is None:
             latest = snapshot_repo.latest_for_device(device.id)
@@ -123,6 +155,7 @@ def backup_and_persist(
         result = run_backup(
             device, profile, credentials,
             previous_text=previous_text,
+            redactor=redactor,
             retries=retries,
         )
 
@@ -138,20 +171,12 @@ def backup_and_persist(
             return result
 
         snapshot_id: int | None = None
+        created_new_snapshot = False
         if result.status in (RunStatus.SUCCESS, RunStatus.UNCHANGED) and result.sha256:
             latest = snapshot_repo.latest_for_device(device.id)
             taken = result.finished_at_utc or datetime.now(UTC)
 
-            store_raw = (
-                SettingsRepo(db).get("store_raw") or "true"
-            ).lower() == "true"
-
-            if not store_raw and contains_redaction_marker(result.normalised_text):
-                logger.warning(
-                    "refusing to save snapshot for %s: content already contains "
-                    "the redaction marker", device.name,
-                )
-            elif latest is not None and latest.sha256 == result.sha256:
+            if latest is not None and latest.sha256 == result.sha256:
                 snapshot_id = latest.id
             else:
                 path, committed, commit_sha = config_repo.store_normal(
@@ -169,18 +194,43 @@ def backup_and_persist(
                 setattr(snap, "commit_sha", commit_sha)  # noqa: B010
                 snapshot_repo.add(snap)
                 snapshot_id = snap.id
+                created_new_snapshot = True
                 logger.info(
                     "snapshot for %s: sha=%s committed=%s redacted=%s",
                     device.name, result.sha256[:12], committed, not store_raw,
                 )
 
+        # When a new snapshot is written, the run's recorded status is
+        # SUCCESS even if run_backup returned UNCHANGED. A run that is
+        # UNCHANGED must point at the latest snapshot; if we just wrote a
+        # new one (the store_raw toggle case), UNCHANGED would point at the
+        # wrong snapshot.
+        run_status = result.status
+        if created_new_snapshot:
+            run_status = RunStatus.SUCCESS
+
         run = BackupRun(
             device_id=device.id,
             started_at_utc=result.started_at_utc,
             finished_at_utc=result.finished_at_utc,
-            status=result.status,
+            status=run_status,
             error=result.error,
             snapshot_id=snapshot_id,
         )
         run_repo.add(run)
+
+        # Return the result with the (possibly upgraded) status so callers
+        # that use result.status for their own bookkeeping agree with the DB.
+        if run_status is not result.status:
+            result = BackupResult(
+                device=result.device,
+                status=run_status,
+                started_at_utc=result.started_at_utc,
+                finished_at_utc=result.finished_at_utc,
+                normalised_text=result.normalised_text,
+                sha256=result.sha256,
+                diff=result.diff,
+                changed=result.changed,
+                error=result.error,
+            )
         return result

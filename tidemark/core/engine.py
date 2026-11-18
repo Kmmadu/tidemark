@@ -14,10 +14,28 @@ M3.1-4 B:
   ``run_backup`` still takes a ``Credentials`` — the resolver lives at the
   edge. There is no optional-parameter fallback; ``--use-env-credentials``
   wraps ``read_credentials()`` in a ``StaticCredentialProvider``.
+
+M3.1-4g:
+- ``run_backup`` accepts an optional ``redactor``. When supplied (the
+  ``store_raw=false`` path), it is applied to the normalised text **before**
+  hashing and diffing, and to ``previous_text`` before diffing so that
+  toggling ``store_raw`` from true to false cannot leak an old raw secret
+  into ``result.diff``.
+- When ``redactor`` is supplied, ``run_backup`` refuses to produce a result
+  if the pre-redaction text already contains ``REDACTED_MARKER`` — a device
+  that has that literal string in its config is not safe to store, even
+  redacted. With ``redactor=None`` (``store_raw=true``) the check is skipped:
+  raw backups are a faithful copy and are never refused on marker grounds.
+- Hash rule: with ``redactor is None`` the result carries ``norm.sha256``
+  unchanged (bit-for-bit identical to pre-4g behaviour). With a redactor
+  the result carries ``hashlib.sha256(redacted_text.encode("utf-8"))``,
+  which is the same algorithm ``normalise`` uses over its own text — so a
+  secret-free config produces the same hash with or without a redactor.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
@@ -43,6 +61,7 @@ from tidemark.core.models import (
 from tidemark.core.normalise import normalise
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.progress import ProgressEvent, ProgressPhase
+from tidemark.core.redact import REDACTED_MARKER, contains_redaction_marker
 
 logger = logging.getLogger(__name__)
 
@@ -71,12 +90,19 @@ def run_backup(
     credentials: Credentials,
     *,
     previous_text: str | None = None,
+    redactor: Callable[[str], str] | None = None,
     retries: int = 2,
     backoff_seconds: float = 1.0,
     on_progress: Callable[[ProgressEvent], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> BackupResult:
-    """Back up one device."""
+    """Back up one device.
+
+    When ``redactor`` is supplied, it is applied after ``normalise`` and
+    before hashing and diffing. ``previous_text`` is also redacted before
+    diffing so a ``store_raw`` toggle from true to false does not leak an
+    old raw secret into ``result.diff``.
+    """
     started = _now_utc()
     driver = Driver(device, profile, credentials)
 
@@ -124,16 +150,55 @@ def run_backup(
     _emit(on_progress, device, ProgressPhase.NORMALISING)
     norm = normalise(raw, profile.volatile_patterns)
 
+    # Marker check runs on the pre-redaction text and ONLY when a redactor is
+    # supplied (store_raw=false). With store_raw=true behaviour is unchanged:
+    # raw backups are a faithful copy and are never refused on marker grounds.
+    if redactor is not None and contains_redaction_marker(norm.text):
+        msg = (
+            f"refusing to store backup for {device.display_name()}: "
+            f"normalised config already contains {REDACTED_MARKER!r}"
+        )
+        logger.warning(msg)
+        _emit(on_progress, device, ProgressPhase.FAILED, msg)
+        return BackupResult(
+            device=device,
+            status=RunStatus.FAILED,
+            started_at_utc=started,
+            finished_at_utc=_now_utc(),
+            error=msg,
+        )
+
+    stored_text = norm.text
+    if redactor is not None:
+        stored_text = redactor(norm.text)
+
+    # Redact previous_text before diffing when a redactor is supplied, so an
+    # old raw snapshot cannot leak a secret into result.diff after a
+    # store_raw=true -> false toggle.
+    previous_for_diff = previous_text
+    if redactor is not None and previous_text is not None:
+        previous_for_diff = redactor(previous_text)
+
     diff_text: str | None = None
     changed = False
-    if previous_text is not None and previous_text != norm.text:
+    if previous_for_diff is not None and previous_for_diff != stored_text:
         diff_text = unified_diff(
-            previous_text,
-            norm.text,
+            previous_for_diff,
+            stored_text,
             from_label=f"{device.display_name()}_previous",
             to_label=f"{device.display_name()}_current",
         )
         changed = True
+
+    # Hash rule:
+    #   redactor is None    -> norm.sha256, byte-for-byte identical to pre-4g.
+    #   redactor is not None -> same algorithm normalise uses, over the
+    #     redacted text. A secret-free config therefore yields the same
+    #     sha256 with or without a redactor.
+    if redactor is None:
+        stored_sha = norm.sha256
+    else:
+        stored_sha = hashlib.sha256(stored_text.encode("utf-8")).hexdigest()
 
     status = RunStatus.SUCCESS if changed or previous_text is None else RunStatus.UNCHANGED
     _emit(on_progress, device, ProgressPhase.DONE)
@@ -142,8 +207,8 @@ def run_backup(
         status=status,
         started_at_utc=started,
         finished_at_utc=_now_utc(),
-        normalised_text=norm.text,
-        sha256=norm.sha256,
+        normalised_text=stored_text,
+        sha256=stored_sha,
         diff=diff_text,
         changed=changed,
     )
@@ -160,10 +225,9 @@ def run_many(
 ) -> list[BackupResult]:
     """Run ``run_backup`` for many devices in parallel.
 
-    Each device resolves its credentials via
-    ``resolve_credentials(device, credential_provider)`` at the moment of
-    its run. A device whose ref is missing (``CredentialNotFound``) produces
-    a ``FAILED`` result for that device; the others continue.
+    This is the "tester" path: no redaction, no persistence. Credentials
+    resolve per device; a missing ref produces a FAILED result for that
+    device only.
     """
     device_list = list(devices)
     results: list[BackupResult] = []
@@ -232,9 +296,9 @@ class BackupRunner(Protocol):
 class DirectBackupRunner:
     """A ``BackupRunner`` that runs backups in worker threads.
 
-    Resolves credentials per device via the provider at the moment of the
-    run. A missing ref produces a ``FAILED`` result for that device without
-    crashing the run.
+    The "tester" path: no redaction, no persistence. Used by Test
+    connection. ``PersistingBackupRunner`` in ``tidemark.store.runner`` is
+    what the GUI Backup buttons use.
     """
 
     def __init__(
