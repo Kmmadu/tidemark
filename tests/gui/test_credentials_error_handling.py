@@ -208,7 +208,7 @@ def test_run_many_aborts_entirely_on_locked_but_not_on_not_found(
     paths.ensure_dirs()
     db = Database(paths.db_path)
     migrate(db)
-    repo = ConfigRepo(paths.configs_git_dir)
+    ConfigRepo(paths.configs_git_dir)
 
     a = DeviceRepo(db).add(Device(
         name="a", host="10.0.0.1", port=22, profile_id="cisco_ios",
