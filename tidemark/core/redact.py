@@ -28,13 +28,28 @@ M3.1-4g:
   fine, because the value is already ``REDACTED_MARKER`` after the first
   substitution and the marker is not itself a secret. Idempotent:
   ``redact(redact(x)) == redact(x)``.
-- The ``username`` rule allows ``privilege`` and ``view`` tokens between the
-  name and the keyword, which Cisco IOS accepts:
-  ``username admin privilege 15 secret 9 $9$...``.
-- The ``snmp-server host`` rule allows the ``traps``/``informs`` and
-  ``v1``/``v2c``/``v3`` and ``auth``/``noauth``/``priv`` directive tokens
-  before the community value: ``snmp-server host 10.0.0.1 traps v2c
-  secret123``.
+
+M3.1-4g-2:
+- ``REDACTION_COVERED_PROFILES`` lists the profiles for which redaction is
+  known to cover the vendor's secret syntax. When ``store_raw=false`` and the
+  device's profile is not in this set, backups fail closed — writing raw
+  would be worse than writing nothing. See ``run_backup`` for the guard.
+- Every anchored rule uses ``^([ \\t]*)`` rather than ``^(\\s*)``. ``\\s``
+  includes ``\\n``, which makes a rule quadratic on whitespace-only inputs;
+  ``[ \\t]`` is bounded to horizontal whitespace. A 200k-blank-line input
+  redacts in well under a second.
+- Values may be quoted. A rule that captures a value now uses ``_VALUE``
+  (``("[^"\\n]*"|\\S+)``) so ``password="a b c"`` is captured whole.
+- Extra Cisco IOS rules: ``tacacs-server host H key V`` and ``radius-server
+  host H ... key V``; ``vtp password V``; ``ppp pap sent-username U password
+  [N] V``. ``snmp-server user`` accepts ``auth sha``, ``sha256``,
+  ``sha-256``, ``sha-512``, etc.
+- Block-scoped ``key`` redaction: ``redact`` runs a second pass,
+  ``_redact_tacacs_radius_blocks``, that tracks ``tacacs server`` /
+  ``radius server`` block boundaries and redacts any indented `` key [0-7]
+  VALUE`` or `` key VALUE`` line inside a block. This replaces the earlier
+  length heuristic (which only caught values ≥8 chars). The pass is
+  linear; it runs once over the whole text, not once per line.
 """
 
 from __future__ import annotations
@@ -45,75 +60,170 @@ import re
 # a migration — the marker is written to disk in snapshots and audit rows.
 REDACTED_MARKER = "<<TIDEMARK-REDACTED>>"
 
+# Profiles for which redaction is known to cover the vendor's secret syntax.
+# When ``store_raw=false`` and the device's profile is not in this set,
+# backups fail closed. This is a safety measure, not a quality judgement:
+# a profile not in the list may have perfectly good rules that were simply
+# not audited, and a raw snapshot of an unaudited profile is better than a
+# redacted one with a missing rule. The list expands as 4g-3 and later
+# patches add vendor coverage.
+REDACTION_COVERED_PROFILES: frozenset[str] = frozenset({
+    "cisco_ios",
+    "mikrotik_routeros",
+})
+
+# Value pattern: a quoted string (no newline inside) or a non-whitespace
+# token. Used as the second capture group in every rule that redacts a
+# value. The quotes, when present, are captured and replaced along with the
+# value so a stored snapshot cannot carry a partial `password="abc`.
+_VALUE = r'("[^"\n]*"|\S+)'
+
 # Ordered most-specific-first. Each rule is (compiled_regex, replacement).
 # The regexes use a group so the value is preserved as ``<redacted>``.
+# All anchors use ``[ \t]*`` rather than ``\s*`` for ReDoS safety.
+#
+# NOTE: block-form `` key`` lines are handled by
+# ``_redact_tacacs_radius_blocks`` below, not by a rule in this list. A
+# single-pass rule cannot see the surrounding ``tacacs server`` / ``radius
+# server`` block without a length heuristic, and a length heuristic is not a
+# rule.
 _RULES: list[tuple[re.Pattern[str], str]] = [
     # ── Cisco IOS ────────────────────────────────────────────────────────
-    (re.compile(r"(?im)^(\s*(?:enable\s+(?:secret|password)\s+)(?:\d+\s+)?)(\S+)\s*$"),
-     rf"\1{REDACTED_MARKER}"),
-    # username NAME [privilege N] [view NAME] (secret|password) [N] VALUE
     (re.compile(
-        r"(?im)^(\s*username\s+\S+(?:\s+(?:privilege|view)\s+\S+)*\s+(?:secret|password)\s+(?:\d+\s+)?)(\S+)\s*$"
+        rf"(?im)^([ \t]*(?:enable\s+(?:secret|password)\s+)(?:\d+\s+)?)({_VALUE})\s*$"
     ), rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*snmp-server\s+community\s+)(\S+)"),
-     rf"\1{REDACTED_MARKER}"),
-    # snmp-server host ADDRESS [traps|informs] [v1|v2c|v3 [auth|noauth|priv]] COMMUNITY
     (re.compile(
-        r"(?im)^(\s*snmp-server\s+host\s+\S+(?:\s+(?:traps|informs))?(?:\s+(?:v1|v2c|v3))?(?:\s+(?:auth|noauth|priv))?\s+)(\S+)"
+        rf"(?im)^([ \t]*username\s+\S+(?:\s+(?:privilege|view)\s+\S+)*\s+(?:secret|password)\s+(?:\d+\s+)?)({_VALUE})\s*$"
     ), rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*key-string\s+(?:\d+\s+)?)(\S+)"),
+    (re.compile(rf"(?im)^([ \t]*snmp-server\s+community\s+)({_VALUE})"),
      rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*pre-shared-key\s+(?:address\s+\S+\s+key\s+(?:\d+\s+)?)?)(\S+)"),
+    (re.compile(
+        rf"(?im)^([ \t]*snmp-server\s+host\s+\S+(?:\s+(?:traps|informs))?(?:\s+(?:v1|v2c|v3))?(?:\s+(?:auth|noauth|priv))?\s+)({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+    (re.compile(rf"(?im)^([ \t]*key-string\s+(?:\d+\s+)?)({_VALUE})"),
      rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*password\s+(?:\d+\s+)?)(\S+)"),
+    (re.compile(
+        rf"(?im)^([ \t]*pre-shared-key\s+(?:address\s+\S+\s+key\s+(?:\d+\s+)?)?)({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+    (re.compile(rf"(?im)^([ \t]*password\s+(?:\d+\s+)?)({_VALUE})"),
      rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*ppp\s+chap\s+password\s+(?:\d+\s+)?)(\S+)"),
+    (re.compile(rf"(?im)^([ \t]*ppp\s+chap\s+password\s+(?:\d+\s+)?)({_VALUE})"),
      rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*neighbor\s+\S+\s+password\s+(?:\d+\s+)?)(\S+)"),
+    (re.compile(rf"(?im)^([ \t]*neighbor\s+\S+\s+password\s+(?:\d+\s+)?)({_VALUE})"),
      rf"\1{REDACTED_MARKER}"),
 
     # ── Additional Cisco IOS families (4g) ───────────────────────────────
-    (re.compile(r"(?im)^(\s*(?:tacacs-server|radius-server)\s+key\s+(?:\d+\s+)?)(\S+)"),
-     rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*ntp\s+authentication-key\s+\d+\s+md5\s+)(\S+)"),
-     rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*ip\s+ospf\s+authentication-key\s+(?:\d+\s+)?)(\S+)"),
-     rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*ip\s+ospf\s+message-digest-key\s+\d+\s+md5\s+(?:\d+\s+)?)(\S+)"),
-     rf"\1{REDACTED_MARKER}"),
-    # snmp-server user NAME GROUP [V3 [auth (md5|sha) AUTH [priv (des|aes ...) PRIV]]]
-    # Redact AUTH and PRIV hash values only, leaving the algorithm names so a
-    # reviewer can see which protocol is configured. Algorithm names are not
-    # secrets; the hashes they are followed by are.
-    (re.compile(r"(?im)(\bsnmp-server\s+user\s+\S+\s+\S+(?:[^\n]*?\bauth\s+(?:md5|sha)\s+))(\S+)"),
-     rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)(\bsnmp-server\s+user\s+\S+\s+\S+(?:[^\n]*?\bpriv\s+(?:des|3des|aes(?:\s+\d+)?)\s+))(\S+)"),
-     rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*crypto\s+isakmp\s+key\s+(?:\d+\s+)?)(\S+)"),
-     rf"\1{REDACTED_MARKER}"),
+    (re.compile(
+        rf"(?im)^([ \t]*(?:tacacs-server|radius-server)\s+key\s+(?:\d+\s+)?)({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+    (re.compile(
+        rf"(?im)^([ \t]*ntp\s+authentication-key\s+\d+\s+md5\s+)({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+    (re.compile(
+        rf"(?im)^([ \t]*ip\s+ospf\s+authentication-key\s+(?:\d+\s+)?)({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+    (re.compile(
+        rf"(?im)^([ \t]*ip\s+ospf\s+message-digest-key\s+\d+\s+md5\s+(?:\d+\s+)?)({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+    (re.compile(
+        rf"(?im)(\bsnmp-server\s+user\s+\S+\s+\S+(?:[^\n]*?\bauth\s+(?:md5|sha(?:[-_]?\d+)?)\s+))({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+    (re.compile(
+        rf"(?im)(\bsnmp-server\s+user\s+\S+\s+\S+(?:[^\n]*?\bpriv\s+(?:des|3des|aes(?:\s+\d+)?)\s+))({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+    (re.compile(
+        rf"(?im)^([ \t]*crypto\s+isakmp\s+key\s+(?:\d+\s+)?)({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+
+    # ── Additional Cisco IOS forms (4g-2) ────────────────────────────────
+    # Flat form with host: tacacs-server host H key V, radius-server host H
+    # [auth-port N acct-port M] key V.
+    (re.compile(
+        rf"(?im)^([ \t]*(?:tacacs-server|radius-server)\s+host\s+\S+(?:[^\n]*?\bkey\s+(?:[0-7]\s+)?))({_VALUE})\s*$"
+    ), rf"\1{REDACTED_MARKER}"),
+    # vtp password V
+    (re.compile(
+        rf"(?im)^([ \t]*vtp\s+password\s+)({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
+    # ppp pap sent-username U password [N] V
+    (re.compile(
+        rf"(?im)^([ \t]*ppp\s+pap\s+sent-username\s+\S+\s+password\s+(?:\d+\s+)?)({_VALUE})"
+    ), rf"\1{REDACTED_MARKER}"),
 
     # ── MikroTik RouterOS ────────────────────────────────────────────────
-    # Explicit forms first — the generic "password=" below covers everything,
-    # but a user/ppp/secret line is common enough that a specific rule is
-    # cheaper to read and easier to test.
-    (re.compile(r"(?im)^(\s*/user\s+add\s+[^\n]*?\bpassword=)(\S+)"),
+    (re.compile(rf"(?im)^([ \t]*/user\s+add\s+[^\n]*?\bpassword=)({_VALUE})"),
      rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*/ppp\s+secret\s+add\s+[^\n]*?\bpassword=)(\S+)"),
+    (re.compile(rf"(?im)^([ \t]*/ppp\s+secret\s+add\s+[^\n]*?\bpassword=)({_VALUE})"),
      rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?im)^(\s*/ppp\s+aaa\s+add\s+[^\n]*?\bsecret=)(\S+)"),
+    (re.compile(rf"(?im)^([ \t]*/ppp\s+aaa\s+add\s+[^\n]*?\bsecret=)({_VALUE})"),
      rf"\1{REDACTED_MARKER}"),
 
-    # MikroTik generic key=value forms.
-    (re.compile(r"(?i)(\bpassword=)(\S+)"), rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?i)(\bsecret=)(\S+)"), rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?i)(\bkey=)(\S+)"), rf"\1{REDACTED_MARKER}"),
+    # MikroTik generic key=value forms (unquoted or quoted).
+    (re.compile(rf"(?i)(\bpassword=)({_VALUE})"), rf"\1{REDACTED_MARKER}"),
+    (re.compile(rf"(?i)(\bsecret=)({_VALUE})"), rf"\1{REDACTED_MARKER}"),
+    (re.compile(rf"(?i)(\bkey=)({_VALUE})"), rf"\1{REDACTED_MARKER}"),
 
     # ── Generic key=value in the same line ───────────────────────────────
-    (re.compile(r"(?i)\b(pass(?:word|wd|phrase)\s*=\s*)([^\s,;]+)"), rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?i)\b(token\s*=\s*)([^\s,;]+)"), rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?i)\b(psk\s*=\s*)([^\s,;]+)"), rf"\1{REDACTED_MARKER}"),
-    (re.compile(r"(?i)\b(api[-_]?key\s*=\s*)([^\s,;]+)"), rf"\1{REDACTED_MARKER}"),
+    (re.compile(rf"(?i)\b(pass(?:word|wd|phrase)\s*=\s*)({_VALUE})"), rf"\1{REDACTED_MARKER}"),
+    (re.compile(rf"(?i)\b(token\s*=\s*)({_VALUE})"), rf"\1{REDACTED_MARKER}"),
+    (re.compile(rf"(?i)\b(psk\s*=\s*)({_VALUE})"), rf"\1{REDACTED_MARKER}"),
+    (re.compile(rf"(?i)\b(api[-_]?key\s*=\s*)({_VALUE})"), rf"\1{REDACTED_MARKER}"),
 ]
+
+
+# ── Block-scoped tacacs/radius key redaction ──────────────────────────────
+#
+# A Cisco IOS config has either a flat form::
+#
+#     tacacs-server key 7 abc123
+#
+# or a block form::
+#
+#     tacacs server TAC1
+#      key 7 abc123
+#
+# The flat form is caught by a rule in ``_RULES`` above. The block form
+# cannot be caught by a single-line rule without a length heuristic, and a
+# length heuristic is not a rule. This pass tracks block boundaries and
+# redacts the value of any indented ``key`` line inside a block, with no
+# length test.
+
+_BLOCK_HEADER_RE = re.compile(
+    r"^[ \t]*(?:tacacs|radius)\s+server\s+\S+", re.IGNORECASE,
+)
+_INDENTED_KEY_RE = re.compile(r"^([ \t]+key\s+(?:[0-7]\s+)?)(\S.*)$")
+_NON_INDENTED_RE = re.compile(r"^[^ \t]")
+
+
+def _redact_tacacs_radius_blocks(text: str) -> str:
+    """Second pass: redact indented `` key`` lines inside tacacs/radius blocks.
+
+    Linear in the number of lines. Runs once over the whole text, not once
+    per line. ``in_block`` is reset by any line that starts at column 0 (a
+    new stanza or separator), which is how Cisco IOS delimits blocks.
+    """
+    if "server" not in text:
+        # Fast path: no possible header. Saves the split for configs that
+        # have no tacacs/radius block at all (the common case for non-Cisco
+        # profiles that reach this function).
+        return text
+    lines = text.split("\n")
+    out: list[str] = []
+    in_block = False
+    for line in lines:
+        if _BLOCK_HEADER_RE.match(line):
+            in_block = True
+            out.append(line)
+            continue
+        if in_block and line and _NON_INDENTED_RE.match(line):
+            in_block = False
+        if in_block:
+            m = _INDENTED_KEY_RE.match(line)
+            if m:
+                out.append(f"{m.group(1)}{REDACTED_MARKER}")
+                continue
+        out.append(line)
+    return "\n".join(out)
 
 
 def redact(text: str | None) -> str | None:
@@ -121,14 +231,17 @@ def redact(text: str | None) -> str | None:
 
     Returns ``None`` unchanged so callers can pass through ``None``.
 
-    Rules run as a **pipeline**: every rule in ``_RULES`` is applied in
-    order, not first-match-wins. Idempotent — ``redact(redact(x)) == redact(x)``.
+    Rules in ``_RULES`` run as a pipeline: every rule is applied in order,
+    not first-match-wins. Idempotent — ``redact(redact(x)) == redact(x)``.
+    A second pass (``_redact_tacacs_radius_blocks``) handles block-form
+    `` key`` lines that need surrounding context to recognise.
     """
     if text is None:
         return None
     out = text
     for pattern, replacement in _RULES:
         out = pattern.sub(replacement, out)
+    out = _redact_tacacs_radius_blocks(out)
     return out
 
 

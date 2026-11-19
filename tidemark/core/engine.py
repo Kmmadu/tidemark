@@ -31,6 +31,11 @@ M3.1-4g:
   the result carries ``hashlib.sha256(redacted_text.encode("utf-8"))``,
   which is the same algorithm ``normalise`` uses over its own text — so a
   secret-free config produces the same hash with or without a redactor.
+
+M3.1-4g-2:
+- Fail closed. When ``redactor`` is supplied and the device's profile is not
+  in ``REDACTION_COVERED_PROFILES``, ``run_backup`` returns FAILED before
+  constructing the ``Driver`` — the device is never contacted.
 """
 
 from __future__ import annotations
@@ -61,7 +66,11 @@ from tidemark.core.models import (
 from tidemark.core.normalise import normalise
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.progress import ProgressEvent, ProgressPhase
-from tidemark.core.redact import REDACTED_MARKER, contains_redaction_marker
+from tidemark.core.redact import (
+    REDACTED_MARKER,
+    REDACTION_COVERED_PROFILES,
+    contains_redaction_marker,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,8 +111,33 @@ def run_backup(
     before hashing and diffing. ``previous_text`` is also redacted before
     diffing so a ``store_raw`` toggle from true to false does not leak an
     old raw secret into ``result.diff``.
+
+    When ``redactor`` is supplied and the profile is not in
+    ``REDACTION_COVERED_PROFILES``, this refuses before any fetch: a
+    redacted snapshot of a profile with no audited rules is worse than no
+    snapshot at all. See ``REDACTION_COVERED_PROFILES`` for the list.
     """
     started = _now_utc()
+
+    # Fail closed: no redactor means raw backup (store_raw=true), which is
+    # always allowed. A redactor means store_raw=false, which requires the
+    # profile to be in the covered set. Checked here, before the Driver is
+    # constructed, so the device is never contacted on an uncovered profile.
+    if redactor is not None and profile.id not in REDACTION_COVERED_PROFILES:
+        msg = (
+            f"no redaction rules for profile {profile.id!r}; "
+            f"set store_raw=true or use a covered profile"
+        )
+        logger.warning("backup refused for %s: %s", device.display_name(), msg)
+        _emit(on_progress, device, ProgressPhase.FAILED, msg)
+        return BackupResult(
+            device=device,
+            status=RunStatus.FAILED,
+            started_at_utc=started,
+            finished_at_utc=_now_utc(),
+            error=msg,
+        )
+
     driver = Driver(device, profile, credentials)
 
     last_error: str | None = None
@@ -120,8 +154,6 @@ def run_backup(
             raw = driver.fetch().text
             break
         except DriverAuthError as exc:
-            # Authentication failures are not transient. Retrying can lock
-            # accounts on TACACS/RADIUS. Do not retry.
             last_error = str(exc)
             logger.warning(
                 "backup authentication failed for %s: %s",
@@ -150,9 +182,6 @@ def run_backup(
     _emit(on_progress, device, ProgressPhase.NORMALISING)
     norm = normalise(raw, profile.volatile_patterns)
 
-    # Marker check runs on the pre-redaction text and ONLY when a redactor is
-    # supplied (store_raw=false). With store_raw=true behaviour is unchanged:
-    # raw backups are a faithful copy and are never refused on marker grounds.
     if redactor is not None and contains_redaction_marker(norm.text):
         msg = (
             f"refusing to store backup for {device.display_name()}: "
@@ -172,9 +201,6 @@ def run_backup(
     if redactor is not None:
         stored_text = redactor(norm.text)
 
-    # Redact previous_text before diffing when a redactor is supplied, so an
-    # old raw snapshot cannot leak a secret into result.diff after a
-    # store_raw=true -> false toggle.
     previous_for_diff = previous_text
     if redactor is not None and previous_text is not None:
         previous_for_diff = redactor(previous_text)
@@ -190,11 +216,6 @@ def run_backup(
         )
         changed = True
 
-    # Hash rule:
-    #   redactor is None    -> norm.sha256, byte-for-byte identical to pre-4g.
-    #   redactor is not None -> same algorithm normalise uses, over the
-    #     redacted text. A secret-free config therefore yields the same
-    #     sha256 with or without a redactor.
     if redactor is None:
         stored_sha = norm.sha256
     else:

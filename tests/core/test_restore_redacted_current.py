@@ -113,7 +113,7 @@ def test_plan_restore_refuses_redacted_current_text(tmp_path: Path) -> None:
     # prove the guard fires on the marker itself, not on the redaction.
     redacted_current_with_marker = REDACTED_MARKER + "\n" + redacted_current
 
-    with pytest.raises(RestoreError, match="redacted|store_raw"):
+    with pytest.raises(RestoreError, match="refreshed configuration is redacted"):
         plan_restore(
             dev, profiles.get(dev.profile_id), snap.id, db, repo,
             current_text=redacted_current_with_marker,
@@ -121,7 +121,20 @@ def test_plan_restore_refuses_redacted_current_text(tmp_path: Path) -> None:
 
 
 def test_plan_restore_refuses_when_store_raw_is_false(tmp_path: Path) -> None:
-    """With store_raw=false the redacted current text triggers the guard."""
+    """With store_raw=false the target snapshot is redacted and refused.
+
+    The target snapshot in this test was written while store_raw=false, so
+    ``is_redacted=True``. ``plan_restore`` refuses it via the pre-existing
+    ``is_redacted`` check. That check runs before the ``store_raw_now``
+    check, so the message is the "was stored with redaction" one, not the
+    "restore is disabled while store_raw=false" one. The new current_text
+    marker guard does not fire because this config has no secrets and so
+    contains no marker.
+
+    This test pins the is_redacted message specifically, and asserts the
+    new marker-guard message is absent — proving the guard we care about is
+    the pre-existing one, not a side-effect of the 4g change.
+    """
     from tidemark.store.repositories import SettingsRepo, SnapshotRepo
     db, paths, repo, dev, profiles = _setup(tmp_path)
     SettingsRepo(db).set("store_raw", "false")
@@ -140,10 +153,13 @@ def test_plan_restore_refuses_when_store_raw_is_false(tmp_path: Path) -> None:
     snap = SnapshotRepo(db).latest_for_device(dev.id)
     assert snap is not None
 
-    # The store_raw=false check fires first. Whether it is the new marker
-    # guard or the pre-existing store_raw check, the plan must be refused.
-    with pytest.raises(RestoreError):
+    with pytest.raises(RestoreError) as exc_info:
         plan_restore(
             dev, profiles.get(dev.profile_id), snap.id, db, repo,
             current_text=result.normalised_text,
         )
+    msg = str(exc_info.value)
+    # The pre-existing is_redacted guard fires (target snapshot is redacted):
+    assert "was stored with redaction" in msg
+    # The new current_text marker guard does NOT fire:
+    assert "refreshed configuration is redacted" not in msg

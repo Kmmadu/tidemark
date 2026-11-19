@@ -46,10 +46,17 @@ M3.1-4g:
   snapshot with ``is_redacted=True`` was written, so UNCHANGED would point
   the run at the wrong snapshot. UNCHANGED-with-new-snapshot is recorded as
   SUCCESS.
+
+M3.1-4g-2:
+- Fail closed: when ``store_raw=false`` and the device's profile is not in
+  ``REDACTION_COVERED_PROFILES``, ``run_backup`` refuses before any fetch.
+  ``backup_and_persist`` records the run row via ``record_failed_run`` as
+  usual, so the failure is visible in the runs list and the CLI.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
@@ -222,15 +229,5 @@ def backup_and_persist(
         # Return the result with the (possibly upgraded) status so callers
         # that use result.status for their own bookkeeping agree with the DB.
         if run_status is not result.status:
-            result = BackupResult(
-                device=result.device,
-                status=run_status,
-                started_at_utc=result.started_at_utc,
-                finished_at_utc=result.finished_at_utc,
-                normalised_text=result.normalised_text,
-                sha256=result.sha256,
-                diff=result.diff,
-                changed=result.changed,
-                error=result.error,
-            )
+            result = dataclasses.replace(result, status=run_status)
         return result

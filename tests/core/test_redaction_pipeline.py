@@ -1,21 +1,7 @@
-"""End-to-end redaction pipeline (4g).
+"""End-to-end redaction pipeline (4g, 4g-2).
 
 Real Database, ConfigRepo, DeviceRepo, StoreCredentialProvider over an
 EncryptedFileStore. Only ConnectHandler is patched. No store is mocked.
-
-Cases covered, one test each:
-- store_raw=false: file on disk and git blob contain the marker, no secret
-- store_raw=false: sha256 is of the redacted text
-- store_raw=false: is_redacted=True
-- same secret twice: same hash, no new snapshot
-- secret-value-only change: no new snapshot (both are markers)
-- store_raw=true: raw content on disk
-- result.diff has no secret, including the store_raw true->false toggle
-- marker check fires only when store_raw=false
-- redactor=redact_text on a secret-free config gives the same sha256 as
-  redactor=None
-- toggle true->false: exactly one new snapshot, is_redacted=True,
-  run.status is SUCCESS
 """
 
 from __future__ import annotations
@@ -56,10 +42,13 @@ def _setup(tmp_path: Path) -> tuple[Database, Paths, ConfigRepo, Device, Profile
 class _StubConnection:
     def __init__(self, text: str) -> None:
         self._text = text
+
     def send_command(self, command: str, **_: object) -> str:
         return self._text
+
     def enable(self) -> None:
         pass
+
     def disconnect(self) -> None:
         pass
 
@@ -68,12 +57,12 @@ class _StubConnect:
     def __init__(self, text: str) -> None:
         self._text = text
         self.calls = 0
+
     def __call__(self, **_kwargs) -> _StubConnection:
         self.calls += 1
         return _StubConnection(self._text)
 
 
-SECRET = "hunter2"
 CISCO_WITH_SECRET = (
     "Building configuration...\n\n"
     "hostname r1\n"
@@ -99,8 +88,6 @@ def _backup(db, paths, repo, dev, profiles, text: str):
         )
 
 
-# ── store_raw=false: on disk, in git, in DB ────────────────────────────────
-
 def test_store_raw_false_writes_redacted_to_disk_and_git(tmp_path: Path) -> None:
     db, paths, repo, dev, profiles = _setup(tmp_path)
     SettingsRepo(db).set("store_raw", "false")
@@ -112,14 +99,12 @@ def test_store_raw_false_writes_redacted_to_disk_and_git(tmp_path: Path) -> None
     assert "abcdef1234" not in result.normalised_text
     assert "abc123def456" not in result.normalised_text
 
-    # File on disk.
     file_path = repo.root / dev.name / "running.cfg"
     on_disk = file_path.read_text(encoding="utf-8")
     assert REDACTED_MARKER in on_disk
     assert "abcdef1234" not in on_disk
     assert "abc123def456" not in on_disk
 
-    # Git blob for the snapshot.
     snap = SnapshotRepo(db).latest_for_device(dev.id)
     assert snap is not None
     assert snap.is_redacted is True
@@ -141,26 +126,18 @@ def test_store_raw_false_sha256_is_of_redacted_text(tmp_path: Path) -> None:
     assert result.sha256 == expected
 
 
-# ── Same secret twice: same hash, no new snapshot ─────────────────────────
-
 def test_store_raw_false_same_secret_no_new_snapshot(tmp_path: Path) -> None:
     db, paths, repo, dev, profiles = _setup(tmp_path)
     SettingsRepo(db).set("store_raw", "false")
     first = _backup(db, paths, repo, dev, profiles, CISCO_WITH_SECRET)
     assert first.status is RunStatus.SUCCESS
-    snaps_before = SnapshotRepo(db).list_for_device(dev.id)
-    assert len(snaps_before) == 1
+    assert len(SnapshotRepo(db).list_for_device(dev.id)) == 1
 
     second = _backup(db, paths, repo, dev, profiles, CISCO_WITH_SECRET)
-    # Identical config: text unchanged after redaction.
     assert second.status is RunStatus.UNCHANGED
     assert second.normalised_text == first.normalised_text
+    assert len(SnapshotRepo(db).list_for_device(dev.id)) == 1
 
-    snaps_after = SnapshotRepo(db).list_for_device(dev.id)
-    assert len(snaps_after) == 1
-
-
-# ── Secret value changed: no new snapshot (both markers) ──────────────────
 
 def test_store_raw_false_secret_value_change_no_new_snapshot(tmp_path: Path) -> None:
     db, paths, repo, dev, profiles = _setup(tmp_path)
@@ -172,8 +149,6 @@ def test_store_raw_false_secret_value_change_no_new_snapshot(tmp_path: Path) -> 
     assert second.status is RunStatus.UNCHANGED
     assert len(SnapshotRepo(db).list_for_device(dev.id)) == 1
 
-
-# ── store_raw=true: raw content on disk ──────────────────────────────────
 
 def test_store_raw_true_writes_raw(tmp_path: Path) -> None:
     db, paths, repo, dev, profiles = _setup(tmp_path)
@@ -194,8 +169,6 @@ def test_store_raw_true_writes_raw(tmp_path: Path) -> None:
     assert snap.is_redacted is False
 
 
-# ── Toggle true -> false: no secret in diff, run is SUCCESS ───────────────
-
 def test_toggle_true_to_false_no_secret_in_diff_and_run_is_success(
     tmp_path: Path,
 ) -> None:
@@ -203,34 +176,51 @@ def test_toggle_true_to_false_no_secret_in_diff_and_run_is_success(
     SettingsRepo(db).set("store_raw", "true")
     first = _backup(db, paths, repo, dev, profiles, CISCO_WITH_SECRET)
     assert first.status is RunStatus.SUCCESS
-    snaps_first = SnapshotRepo(db).list_for_device(dev.id)
-    assert len(snaps_first) == 1
+    assert len(SnapshotRepo(db).list_for_device(dev.id)) == 1
 
     SettingsRepo(db).set("store_raw", "false")
     second = _backup(db, paths, repo, dev, profiles, CISCO_WITH_SECRET)
 
-    # The diff (between previous raw text and current redacted text) must not
-    # contain the secret on the "-" side. The previous_text was redacted
-    # before diffing.
     diff = second.diff or ""
     assert "abcdef1234" not in diff
     assert "abc123def456" not in diff
 
-    # One new snapshot with is_redacted=True.
     snaps_second = SnapshotRepo(db).list_for_device(dev.id)
     assert len(snaps_second) == 2
-    latest = snaps_second[0]  # list_for_device is newest-first per SnapshotRepo convention
+    latest = snaps_second[0]
     assert latest.is_redacted is True
 
-    # The run row must be SUCCESS, not UNCHANGED, because a new snapshot was
-    # written. This is the "UNCHANGED with a new snapshot" fix.
     runs = RunRepo(db).list_for_device(dev.id, limit=10)
     latest_run = runs[0]
     assert latest_run.status is RunStatus.SUCCESS
     assert latest_run.snapshot_id == latest.id
 
 
-# ── Marker check fires only when store_raw=false ─────────────────────────
+def test_toggle_true_to_false_real_change_no_secret_in_diff(
+    tmp_path: Path,
+) -> None:
+    """4g-2: the same toggle, but the config genuinely changes.
+
+    Previous test proved the "no change after redaction" path. This one
+    proves the "real change" path: the diff is non-empty, it reflects the
+    real change, and it contains no secret from the previous (raw) snapshot.
+    """
+    db, paths, repo, dev, profiles = _setup(tmp_path)
+    SettingsRepo(db).set("store_raw", "true")
+    _backup(db, paths, repo, dev, profiles, CISCO_WITH_SECRET)
+
+    SettingsRepo(db).set("store_raw", "false")
+    changed = CISCO_WITH_SECRET.replace(
+        "interface GigabitEthernet0/1\n",
+        "interface GigabitEthernet0/1\n description new\n",
+    )
+    second = _backup(db, paths, repo, dev, profiles, changed)
+
+    diff = second.diff or ""
+    assert "description new" in diff
+    assert "abcdef1234" not in diff
+    assert "abc123def456" not in diff
+
 
 def test_marker_in_raw_config_saved_when_store_raw_true(tmp_path: Path) -> None:
     db, paths, repo, dev, profiles = _setup(tmp_path)
@@ -241,7 +231,7 @@ def test_marker_in_raw_config_saved_when_store_raw_true(tmp_path: Path) -> None:
     result = _backup(db, paths, repo, dev, profiles, text_with_marker)
     assert result.status is RunStatus.SUCCESS
     assert result.normalised_text is not None
-    assert REDACTED_MARKER in result.normalised_text  # the literal is preserved
+    assert REDACTED_MARKER in result.normalised_text
 
 
 def test_marker_in_raw_config_refused_when_store_raw_false(tmp_path: Path) -> None:
@@ -256,17 +246,10 @@ def test_marker_in_raw_config_refused_when_store_raw_false(tmp_path: Path) -> No
     assert SnapshotRepo(db).list_for_device(dev.id) == []
 
 
-# ── Secret-free config: same sha256 with or without redactor ─────────────
-
 def test_secret_free_config_same_sha256_with_and_without_redactor(
     tmp_path: Path,
 ) -> None:
-    """A config with no secrets must hash identically with and without redact.
-
-    This catches an over-broad rule that eats a benign line: if the rule
-    silently changes a non-secret line, the redacted hash differs from the
-    raw hash even though there was no secret to redact.
-    """
+    """A config with no secrets must hash identically with and without redact."""
     from tidemark.core.engine import run_backup
 
     plain = (
