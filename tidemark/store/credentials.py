@@ -48,6 +48,17 @@ M3.1-4 A2:
   The salt is stable across writes so ``set()`` on an existing file reuses
   the cached key rather than deriving afresh.
 - ``CredentialStoreLocked`` raised when a locked store is read.
+
+M3.1-4h:
+- ``EncryptedFileStore.unlock(passphrase)`` derives the key from the
+  supplied passphrase, decrypts the payload once to prove correctness, and
+  caches the derived key. After a successful ``unlock()``, ``get``/``set``/
+  ``delete`` work from any thread without prompting. ``WrongPassphrase``
+  is raised on a bad passphrase; the cache is invalidated in that case so
+  no half-derived key remains.
+- ``CredentialStoreLocked`` is imported from ``tidemark.core.credentials``
+  and re-exported. It moved to core so ``core.engine`` can raise it from
+  ``run_many`` without importing store.
 """
 
 from __future__ import annotations
@@ -69,17 +80,55 @@ import keyring
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from tidemark.core.credentials import CredentialNotFound, Credentials
+from tidemark.core.credentials import (
+    CredentialError,
+    CredentialNotFound,
+    Credentials,
+    CredentialStoreLocked,
+)
 from tidemark.store.db import Database
+
+# Re-export for callers that import from this module. Keeping the exception
+# in core.credentials is what lets core.engine raise it without importing
+# store.
+__all__ = [
+    "CredentialError",
+    "CredentialNotFound",
+    "CredentialStore",
+    "CredentialStoreError",
+    "CredentialStoreFactory",
+    "CredentialStoreLocked",
+    "CredentialStoreUnavailable",
+    "Credentials",
+    "EncryptedFileStore",
+    "FilePassphraseProvider",
+    "InteractivePassphraseProvider",
+    "KeyringStore",
+    "NullPassphraseProvider",
+    "PassphraseProvider",
+    "StaticPassphraseProvider",
+    "StoreCredentialProvider",
+    "WrongPassphrase",
+    "passphrase_provider_from_env",
+    "probe_keyring",
+    "reconcile",
+]
 
 logger = logging.getLogger(__name__)
 
 
-# ── Public exceptions ───────────────────────────────────────────────────────
+# ── Public exceptions (defined here, subclasses of CredentialStoreError) ───
 
-class CredentialStoreError(RuntimeError):
-    """Base class for store-side credential errors."""
+class CredentialStoreError(CredentialError):
+    """Base class for store-side credential errors.
 
+    Inherits from ``CredentialError`` (core) so a single
+    ``except CredentialError`` in the GUI catches ``CredentialStoreLocked``,
+    ``CredentialStoreError``, ``WrongPassphrase``, ``CredentialStoreUnavailable``
+    and ``CredentialNotFound`` in one place. Callers that want to handle
+    only store-layer failures (a working store, not a locked one) continue
+    to catch ``CredentialStoreError``.
+    """
 
 class CredentialStoreUnavailable(CredentialStoreError):
     """Raised when the configured store cannot be used."""
@@ -87,14 +136,6 @@ class CredentialStoreUnavailable(CredentialStoreError):
 
 class WrongPassphrase(CredentialStoreError):
     """Raised when the file store cannot decrypt with the supplied passphrase."""
-
-
-class CredentialStoreLocked(CredentialStoreError):
-    """Raised when a locked store is read from a context that cannot prompt.
-
-    A locked store in a worker thread (where ``getpass`` would block) must
-    surface this so the GUI can prompt the user on the main thread.
-    """
 
 
 _REF_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -322,20 +363,11 @@ class EncryptedFileStore:
         self._passphrase_provider = passphrase_provider
         self._db = db
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        # Derived key cache. `_key_lock` protects both `_derived_key` and
-        # `_cached_salt`, and the derive itself, so a cold cache with N
-        # concurrent gets derives exactly once.
         self._derived_key: bytes | None = None
         self._cached_salt: bytes | None = None
         self._key_lock = threading.Lock()
 
     def _derive_key(self, salt: bytes) -> bytes:
-        """Derive the Fernet key, caching by salt.
-
-        A change of salt (only happens for a brand-new file) invalidates the
-        cache; the same salt returns the cached key without re-deriving. This
-        is what makes a second ``set()`` on an existing file reuse the key.
-        """
         with self._key_lock:
             if self._cached_salt == salt and self._derived_key is not None:
                 return self._derived_key
@@ -350,8 +382,46 @@ class EncryptedFileStore:
             self._derived_key = None
             self._cached_salt = None
 
+    def unlock(self, passphrase: str) -> None:
+        """Derive the key from ``passphrase``, prove it decrypts, cache it.
+
+        Called from the GUI thread when the user supplies a passphrase in a
+        masked dialog. Raises ``WrongPassphrase`` if the passphrase does not
+        decrypt the existing payload. On success the key is installed in
+        ``_derived_key`` / ``_cached_salt`` so ``get``, ``set`` and ``delete``
+        work from any thread without further prompting.
+
+        If the file does not exist (a brand-new store), there is nothing to
+        prove yet: the passphrase is accepted, the key is derived and cached
+        against a fresh salt, and the first ``set`` writes the file.
+        """
+        if not self._path.exists():
+            salt = os.urandom(_SALT_LEN)
+            with self._key_lock:
+                kdf = Scrypt(salt=salt, length=32, n=2 ** _N_LOG2, r=_R, p=_P)
+                raw = kdf.derive(passphrase.encode("utf-8"))
+                self._derived_key = base64.urlsafe_b64encode(raw)
+                self._cached_salt = salt
+            return
+
+        _, salt, token = self._read_header()
+        kdf = Scrypt(salt=salt, length=32, n=2 ** _N_LOG2, r=_R, p=_P)
+        raw = kdf.derive(passphrase.encode("utf-8"))
+        candidate_key = base64.urlsafe_b64encode(raw)
+        try:
+            Fernet(candidate_key).decrypt(token)
+        except InvalidToken as exc:
+            with self._key_lock:
+                self._derived_key = None
+                self._cached_salt = None
+            raise WrongPassphrase(
+                "cannot decrypt credential file with supplied passphrase"
+            ) from exc
+        with self._key_lock:
+            self._derived_key = candidate_key
+            self._cached_salt = salt
+
     def _read_header(self) -> tuple[bytes, bytes, bytes]:
-        """Read magic + salt + token from the file. Returns (magic, salt, token)."""
         if not self._path.exists():
             return b"", b"", b""
         with self._path.open("rb") as fh:
@@ -389,9 +459,6 @@ class EncryptedFileStore:
         try:
             plaintext = Fernet(key).decrypt(token)
         except InvalidToken as exc:
-            # A failed decrypt means the cached key is wrong (wrong
-            # passphrase, or the file was rekeyed externally). Invalidate
-            # so the next attempt derives fresh.
             self._invalidate_cache()
             raise WrongPassphrase(
                 "cannot decrypt credential file with supplied passphrase"
@@ -399,9 +466,6 @@ class EncryptedFileStore:
         return json.loads(plaintext.decode("utf-8"))
 
     def _write_payload(self, payload: dict) -> None:
-        # Preserve the existing salt across writes; only generate a new
-        # salt for a fresh file. This is what lets `set()` on an existing
-        # file reuse the cached key.
         if self._path.exists():
             _, salt, _ = self._read_header()
         else:
@@ -459,7 +523,6 @@ class EncryptedFileStore:
         payload = self._read_payload()
         payload["credentials"][ref] = {"username": username, "password": password}
         self._locked_write(payload)
-        # Index only after the secret is durably on disk.
         _index_upsert(self._db, ref, self.kind)
 
     def delete(self, ref: str) -> None:
@@ -467,11 +530,9 @@ class EncryptedFileStore:
         payload = self._read_payload()
         payload["credentials"].pop(ref, None)
         self._locked_write(payload)
-        # Index only if it points at *this* backend.
         _index_remove_if_backend(self._db, ref, self.kind)
 
     def list_refs(self) -> list[str]:
-        # Index only — no unlock, no file read.
         return _index_list(self._db)
 
     def rekey(self, old: PassphraseProvider, new: PassphraseProvider) -> None:
@@ -495,11 +556,6 @@ class EncryptedFileStore:
 
 class StoreCredentialProvider:
     """Adapt a ``CredentialStore`` to the ``CredentialProvider`` Protocol.
-
-    ``CredentialStore.get`` returns ``tuple[str, str]``; the provider
-    Protocol requires ``Credentials | None``. They are not interchangeable.
-    This adapter is the only correct bridge: pass the adapter wherever a
-    provider is expected, never the store itself.
 
     Only ``CredentialNotFound`` becomes ``None``. ``WrongPassphrase``,
     ``CredentialStoreLocked`` and every other ``CredentialStoreError``

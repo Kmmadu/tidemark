@@ -1,12 +1,13 @@
 """
 tidemark.core.credentials
 ─────────────────────────
-Credential data types, the CredentialProvider Protocol, and the resolution
-rules that map a ``Device.credential_ref`` to a ``Credentials`` object.
+Credential data types, the CredentialProvider Protocol, the credential
+error classes, and the resolution rules that map a ``Device.credential_ref``
+to a ``Credentials`` object.
 
-``CredentialNotFound`` lives here (not in store) so both core and store can
-raise and catch it without a dependency loop. ``tidemark.store.credentials``
-re-exports it.
+The error classes live here (not in store) so both core and store can raise
+and catch them without a dependency loop. ``tidemark.store.credentials``
+re-exports them.
 
 ``CredentialProvider`` is a minimal Protocol — ``get(ref) -> Credentials | None``.
 The store's ``CredentialStore`` does NOT satisfy it structurally (its ``get``
@@ -24,6 +25,18 @@ M3.1-4 A1:
 - ``CredentialProvider`` Protocol + ``StaticCredentialProvider`` added.
 - ``resolve_credentials(device, provider)`` added with no fallback when the
   device names an explicit ref that is missing.
+
+M3.1-4h:
+- ``CredentialError`` is the common base for every credential-related
+  exception in core and store. Callers that want to catch "any credential
+  failure" catch ``CredentialError``. Callers that want a narrower behaviour
+  catch the specific subclass.
+- ``CredentialStoreLocked`` moves here from store so ``core.engine`` can
+  raise it from ``run_many`` without importing store (the frozen rule is
+  that core never imports store). ``tidemark.store.credentials`` re-exports
+  it. ``CredentialStoreError`` in store also inherits ``CredentialError``,
+  so a single ``except CredentialError`` in the GUI catches every
+  credential-side failure with one message.
 """
 
 from __future__ import annotations
@@ -37,12 +50,34 @@ from tidemark.core.models import Device
 
 # ── Exceptions ──────────────────────────────────────────────────────────────
 
-class CredentialNotFound(RuntimeError):
+class CredentialError(RuntimeError):
+    """Common base for every credential-related error in core and store.
+
+    Catching ``CredentialError`` catches ``CredentialNotFound``,
+    ``CredentialStoreLocked`` and every ``CredentialStoreError`` from the
+    store layer. Callers that want to handle them differently catch the
+    specific subclass instead.
+    """
+
+
+class CredentialNotFound(CredentialError):
     """Raised when a credential ref is not present in the provider.
 
     For explicit per-device refs, this is never softened to a fallback: the
     wrong credentials against a TACACS/RADIUS-backed device can lock the
     account.
+    """
+
+
+class CredentialStoreLocked(CredentialError):
+    """Raised when a locked store is read from a context that cannot prompt.
+
+    Lives in core so ``core.engine`` can propagate it without importing
+    store. Re-exported from ``tidemark.store.credentials`` for compatibility
+    with existing call sites.
+
+    A locked store in a worker thread (where ``getpass`` would block) must
+    surface this so the GUI can prompt the user on the main thread.
     """
 
 

@@ -41,6 +41,17 @@ M3.1-4e-fix:
   that guarded against a wiring bug. Under the new indexing every entry is
   filled by construction; the trailing comprehension cannot drop an entry.
 
+M3.1-4h:
+- ``run_all`` re-raises ``CredentialStoreLocked`` (imported from
+  ``tidemark.core.credentials``; **not** from store — the frozen rule is
+  that core never imports store). Without this, a locked store would
+  become N per-device "unexpected error: the credential store is locked"
+  results instead of one typed signal. The GUI catches it once and shows
+  one unlock dialog.
+- ``run_one`` already re-raises ``CredentialStoreLocked`` because it has
+  no handler for it; ``resolve_credentials`` propagates, and the worker
+  catches it. No code change to ``run_one``.
+
 Known limitation: ``backup_and_persist`` does not forward
 ``run_backup``'s ``on_progress`` callbacks, so the GUI only sees a start
 and a finish per device, not the connect/fetch/normalise phases.
@@ -54,7 +65,12 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
-from tidemark.core.credentials import CredentialNotFound, CredentialProvider, resolve_credentials
+from tidemark.core.credentials import (
+    CredentialNotFound,
+    CredentialProvider,
+    CredentialStoreLocked,
+    resolve_credentials,
+)
 from tidemark.core.models import BackupResult, Device, RunStatus
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.progress import ProgressEvent, ProgressPhase
@@ -148,6 +164,10 @@ class PersistingBackupRunner:
                 finished_at_utc=finished,
                 error=str(exc),
             )
+        # CredentialStoreLocked propagates from resolve_credentials to the
+        # caller (BackupWorker catches it and emits ``locked``). No catch
+        # here — the exception means the store was never unlocked, so the
+        # runner has nothing to do but let it through.
 
         profile = self._profiles.get(device.profile_id)
         try:
@@ -186,6 +206,12 @@ class PersistingBackupRunner:
         order. ``cancel_event`` is checked between devices; a device in
         progress is allowed to finish. Disabled devices are filtered out
         before dispatch and produce no result.
+
+        A locked store aborts the whole run with ``CredentialStoreLocked``;
+        the GUI catches it once and shows one unlock dialog. Other in-flight
+        futures complete normally; their results are discarded because the
+        run aborts. That is correct — the store was never unlocked, so
+        nothing persisted.
         """
         devices = [d for d in self._device_source() if d.enabled]
         results: list[BackupResult | None] = [None] * len(devices)
@@ -205,6 +231,9 @@ class PersistingBackupRunner:
                 results[idx] = self.run_one(
                     device, on_progress=on_progress, cancel_event=cancel_event,
                 )
+            except CredentialStoreLocked:
+                # Propagate to the caller. See the docstring.
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.exception(
                     "unexpected error backing up %s", device.display_name(),

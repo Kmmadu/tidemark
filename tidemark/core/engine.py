@@ -36,6 +36,16 @@ M3.1-4g-2:
 - Fail closed. When ``redactor`` is supplied and the device's profile is not
   in ``REDACTION_COVERED_PROFILES``, ``run_backup`` returns FAILED before
   constructing the ``Driver`` — the device is never contacted.
+
+M3.1-4h:
+- ``run_many`` re-raises ``CredentialStoreLocked`` (imported from
+  ``tidemark.core.credentials``; **not** from store — the frozen rule is
+  that core never imports store). Without this, a locked store would become
+  N per-device "unexpected error: the credential store is locked" results
+  instead of one typed signal. The GUI catches it once and shows one unlock
+  dialog. Other in-flight futures complete normally; their results are
+  discarded because the whole run aborts, which is correct — the store was
+  never unlocked, so nothing persisted.
 """
 
 from __future__ import annotations
@@ -53,6 +63,7 @@ from tidemark.core.credentials import (
     CredentialNotFound,
     CredentialProvider,
     Credentials,
+    CredentialStoreLocked,
     resolve_credentials,
 )
 from tidemark.core.diffing import unified_diff
@@ -249,6 +260,10 @@ def run_many(
     This is the "tester" path: no redaction, no persistence. Credentials
     resolve per device; a missing ref produces a FAILED result for that
     device only.
+
+    A locked store (``CredentialStoreLocked``) aborts the whole run rather
+    than becoming N per-device "unexpected error" results. The GUI catches
+    it once and shows one unlock dialog.
     """
     device_list = list(devices)
     results: list[BackupResult] = []
@@ -268,6 +283,10 @@ def run_many(
                 finished_at_utc=_now_utc(),
                 error=str(exc),
             )
+        except CredentialStoreLocked:
+            # A locked store aborts the whole run. The GUI shows one unlock
+            # dialog, not N failures.
+            raise
         return run_backup(
             device, profile, credentials,
             on_progress=on_progress, cancel_event=cancel_event,
@@ -279,6 +298,12 @@ def run_many(
             device = futures[fut]
             try:
                 results.append(fut.result())
+            except CredentialStoreLocked:
+                # Propagate to the caller. Any other in-flight futures
+                # complete normally; their results are discarded because the
+                # run aborts. That is correct — the store was never unlocked,
+                # so nothing persisted.
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.exception("unexpected error backing up %s", device.display_name())
                 results.append(
@@ -354,6 +379,8 @@ class DirectBackupRunner:
                 finished_at_utc=_now_utc(),
                 error=str(exc),
             )
+        # CredentialStoreLocked propagates from resolve_credentials to the
+        # caller (BackupWorker catches it and emits ``locked``).
         return run_backup(
             device, self._profiles.get(device.profile_id), credentials,
             on_progress=on_progress, cancel_event=cancel_event,

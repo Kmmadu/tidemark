@@ -24,11 +24,12 @@ M3.1-4 C2:
   provider is given. When ``provider`` is ``None`` (demo mode, tests) it
   falls back to ``read_credentials``.
 
-M3.1-4d:
-- ``_start_restore`` also catches ``CredentialStoreError`` (WrongPassphrase,
-  CredentialStoreLocked, CredentialStoreUnavailable) and shows the message
-  in the result label instead of crashing the GUI thread. Unlock UX is
-  M3.1-4h.
+M3.1-4d, M3.1-4h:
+- ``_start_restore`` catches ``CredentialError`` (the common base of
+  CredentialNotFound, CredentialStoreLocked, CredentialStoreError,
+  WrongPassphrase and CredentialStoreUnavailable) and shows the message in
+  the result label instead of crashing the GUI thread. Unlock UX is
+  M3.1-4h; the wizard's job is only to show the message.
 
 While a restore is running, ``reject()`` and ``closeEvent`` are no-ops and
 Back/Cancel are disabled. Killing the process mid-apply is not prevented
@@ -53,7 +54,7 @@ from PySide6.QtWidgets import (
 )
 
 from tidemark.core.credentials import (
-    CredentialNotFound,
+    CredentialError,
     CredentialProvider,
     read_credentials,
     resolve_credentials,
@@ -71,7 +72,6 @@ from tidemark.core.restore import (
 from tidemark.core.restore_risk_ios import Severity
 from tidemark.gui.workers.backup_worker import BackupWorker
 from tidemark.gui.workers.restore_worker import RestoreWorker
-from tidemark.store.credentials import CredentialStoreError
 from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
 from tidemark.store.paths import Paths
@@ -460,13 +460,11 @@ class RestoreWizard(QWizard):
         if self._provider is not None:
             try:
                 credentials = resolve_credentials(self._device, self._provider)
-            except CredentialNotFound as exc:
-                self._result_label.setText(str(exc))
-                return
-            except CredentialStoreError as exc:
-                # WrongPassphrase, CredentialStoreLocked, CredentialStoreUnavailable,
-                # or any other store-side failure. Show it on the result label;
-                # do not crash the GUI thread. Unlock UX is M3.1-4h.
+            except CredentialError as exc:
+                # CredentialNotFound, CredentialStoreLocked, CredentialStoreError,
+                # WrongPassphrase, CredentialStoreUnavailable — every credential
+                # failure becomes a message on the result label. Do not crash
+                # the GUI thread. Unlock UX is M3.1-4h.
                 self._result_label.setText(str(exc))
                 return
         else:
