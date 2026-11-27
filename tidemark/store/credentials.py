@@ -223,10 +223,7 @@ class NullPassphraseProvider:
     """
 
     def __call__(self) -> str:
-        raise CredentialStoreLocked(
-            "the credential store is locked; unlock it from the GUI "
-            "or run the command from a terminal"
-        )
+        raise CredentialStoreLocked("the credential store is locked")
 
 
 # ── Index helpers ──────────────────────────────────────────────────────────
@@ -391,10 +388,19 @@ class EncryptedFileStore:
         ``_derived_key`` / ``_cached_salt`` so ``get``, ``set`` and ``delete``
         work from any thread without further prompting.
 
+        Raises ``ValueError`` for an empty passphrase. This is not the
+        dialog's job: a caller that bypasses the dialog (tests, future code)
+        must not be able to create or unlock a store with an empty
+        passphrase. ``credentials.enc`` encrypted under an empty passphrase
+        is unrecoverable if the machine is compromised, and there is no
+        legitimate reason to allow it.
+
         If the file does not exist (a brand-new store), there is nothing to
         prove yet: the passphrase is accepted, the key is derived and cached
         against a fresh salt, and the first ``set`` writes the file.
         """
+        if not passphrase:
+            raise ValueError("passphrase must be non-empty")
         if not self._path.exists():
             salt = os.urandom(_SALT_LEN)
             with self._key_lock:

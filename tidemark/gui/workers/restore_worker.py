@@ -18,6 +18,11 @@ required keyword-only argument there, and forgetting it raised ``TypeError``
 before any SSH happened (F3). ``DeviceLockedError`` is caught explicitly
 and reported as "device busy", because it is not a ``RestoreError`` and
 would otherwise be reported as "unexpected error".
+
+M3.1-4h: new ``locked`` signal for ``CredentialStoreLocked``. The wizard
+connects it to ``MainWindow.ensure_unlocked`` and retries the restore
+exactly once. Emitting ``failed`` here would show the restore as a plain
+error instead of prompting for the passphrase.
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
-from tidemark.core.credentials import Credentials
+from tidemark.core.credentials import Credentials, CredentialStoreLocked
 from tidemark.core.restore import RestoreError, RestorePlan, apply_restore
 from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
@@ -40,6 +45,7 @@ class _Signals(QObject):
     progress = Signal(str)
     finished = Signal(object)   # AttemptOutcome
     failed = Signal(str)        # error message
+    locked = Signal()
     done = Signal()
 
 
@@ -92,6 +98,10 @@ class RestoreWorker(QObject):
         return self._signals.failed
 
     @property
+    def locked(self):  # noqa: ANN201
+        return self._signals.locked
+
+    @property
     def done(self):  # noqa: ANN201
         return self._signals.done
 
@@ -114,6 +124,10 @@ class RestoreWorker(QObject):
                     on_progress=self._signals.progress.emit,
                 )
                 self._signals.finished.emit(outcome)
+            except CredentialStoreLocked:
+                # The store is locked. Abort; the wizard prompts and retries
+                # once. No failed/1-message-per-device here.
+                self._signals.locked.emit()
             except DeviceLockedError as exc:
                 # Device busy: the lock was never taken, so no attempt row
                 # was written and no SSH happened. This is not a

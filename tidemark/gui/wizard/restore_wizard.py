@@ -1,41 +1,20 @@
 """
 QWizard for planning and applying a restore.
 
-Pages:
-  1. Select snapshot
-  2. Plan & risk flags (checkbox per high flag, plus one per unresolved
-     unverified attempt)
-  3. Options (allow_removals)
-  4. Confirm (typed token)
-  5. Progress
-  6. Result
+See the previous versions of this file for the full flow description. The
+M3.1-4h additions:
 
-The plan page refreshes the device's running configuration via a
-``BackupWorker`` before calling ``plan_restore``. Next stays disabled until
-the refresh finishes and the plan is ready. Errors are shown on the page.
-
-The wizard never applies without a matching token and acknowledgements, and
-never saves startup-config without verifying the post-state first
-(``apply_restore`` enforces this).
-
-M3.1-4 C2:
-- ``RestoreWizard`` accepts a ``CredentialProvider``. ``_start_restore``
-  resolves credentials per device via ``resolve_credentials`` when a
-  provider is given. When ``provider`` is ``None`` (demo mode, tests) it
-  falls back to ``read_credentials``.
-
-M3.1-4d, M3.1-4h:
-- ``_start_restore`` catches ``CredentialError`` (the common base of
-  CredentialNotFound, CredentialStoreLocked, CredentialStoreError,
-  WrongPassphrase and CredentialStoreUnavailable) and shows the message in
-  the result label instead of crashing the GUI thread. Unlock UX is
-  M3.1-4h; the wizard's job is only to show the message.
-
-While a restore is running, ``reject()`` and ``closeEvent`` are no-ops and
-Back/Cancel are disabled. Killing the process mid-apply is not prevented
-by the UI — the recovery path is the pre-restore snapshot plus the
-``restore_attempts`` row, which ``sweep_stale()`` reports as ``unverified``
-on the next startup. See ``tidemark.core.restore`` for the full flow.
+- ``unlocker`` is threaded through: ``RestoreWizard(unlocker=...)`` →
+  ``_PlanPage`` (refresh worker) and ``_start_restore`` (restore worker).
+- Every worker signal goes through ``guarded(self, worker, slot)``. A
+  stale worker's queued signals are dropped when ``worker is not
+  self._<slot worker attribute>``.
+- On ``CredentialStoreLocked`` from ``resolve_credentials`` in
+  ``_start_restore``, the wizard calls the unlocker and retries the whole
+  restore attempt exactly once. A second locked is final.
+- On the worker ``locked`` signal (``apply_restore`` re-locked mid-flight),
+  the old worker is parked and the same retry-once path runs.
+- Every error message shown to the user is passed through ``redact()``.
 """
 
 from __future__ import annotations
@@ -55,13 +34,16 @@ from PySide6.QtWidgets import (
 
 from tidemark.core.credentials import (
     CredentialError,
+    CredentialNotFound,
     CredentialProvider,
+    CredentialStoreLocked,
     read_credentials,
     resolve_credentials,
 )
 from tidemark.core.engine import BackupRunner
 from tidemark.core.models import Device
 from tidemark.core.profiles import ProfileRegistry
+from tidemark.core.redact import redact
 from tidemark.core.restore import (
     RestoreConfirmationError,
     RestoreError,
@@ -70,6 +52,7 @@ from tidemark.core.restore import (
     plan_restore,
 )
 from tidemark.core.restore_risk_ios import Severity
+from tidemark.gui.unlock import RetryOnce, Unlocker, guarded, park_worker
 from tidemark.gui.workers.backup_worker import BackupWorker
 from tidemark.gui.workers.restore_worker import RestoreWorker
 from tidemark.store.db import Database
@@ -116,17 +99,28 @@ class _SnapshotPage(QWizardPage):
 # ── Page: plan & risk flags ────────────────────────────────────────────────
 
 class _PlanPage(QWizardPage):
-    def __init__(self, db: Database, paths: Paths, device: Device,
-                 runner: BackupRunner, plan_holder: dict) -> None:
+    def __init__(
+        self,
+        db: Database,
+        paths: Paths,
+        device: Device,
+        runner: BackupRunner,
+        plan_holder: dict,
+        *,
+        unlocker: Unlocker | None = None,
+    ) -> None:
         super().__init__()
         self._db = db
         self._paths = paths
         self._device = device
         self._runner = runner
         self._holder = plan_holder
+        self._unlocker = unlocker
         self._ack: dict[str, QCheckBox] = {}
         self._unverified_ack: dict[int, QCheckBox] = {}
         self._refresh_worker: BackupWorker | None = None
+        self._refresh_parked: list[BackupWorker] = []
+        self._refresh_guard: RetryOnce | None = None
         self._refresh_pending = False
         self.setTitle("Plan & risk flags")
         self.setSubTitle("Review the plan. Tick every high-risk flag to continue.")
@@ -155,12 +149,24 @@ class _PlanPage(QWizardPage):
         self._refresh_pending = True
         self._details.setPlainText("Refreshing current configuration…")
         self.completeChanged.emit()
+        self._refresh_guard = RetryOnce()
+        self._attempt_refresh()
 
+    def _attempt_refresh(self) -> None:
         worker = BackupWorker(self._runner, self._device)
-        worker.finished_one.connect(self._on_refresh_finished)
-        worker.failed.connect(self._on_refresh_failed)
-        worker.done.connect(self._on_refresh_done)
         self._refresh_worker = worker
+        worker.finished_one.connect(
+            guarded(self, worker, self._on_refresh_finished, attr="_refresh_worker")
+        )
+        worker.failed.connect(
+            guarded(self, worker, self._on_refresh_failed, attr="_refresh_worker")
+        )
+        worker.locked.connect(
+            guarded(self, worker, self._on_refresh_locked, attr="_refresh_worker")
+        )
+        worker.done.connect(
+            guarded(self, worker, self._on_refresh_done, attr="_refresh_worker")
+        )
         worker.run_one()
 
     def _on_refresh_finished(self, result) -> None:  # noqa: ANN001
@@ -189,18 +195,33 @@ class _PlanPage(QWizardPage):
             )
         except (RestoreModeError, RestoreError, RestoreConfirmationError,
                 SnapshotIntegrityError) as exc:
-            self._show_error(str(exc))
+            self._show_error(redact(str(exc)) or "plan failed")
             return
         self._holder["plan"] = plan
         self._holder["token"] = plan.confirm_token
         self._rebuild_checks(plan)
 
     def _on_refresh_failed(self, message: str) -> None:
-        self._show_error(f"refresh failed: {message}")
+        self._show_error(f"refresh failed: {redact(message) or ''}")
+
+    def _on_refresh_locked(self) -> None:
+        park_worker(self._refresh_worker, self._refresh_parked)
+        self._refresh_worker = None
+
+        guard = self._refresh_guard
+        if guard is not None and guard.take() and self._unlocker is not None \
+                and self._unlocker(self):
+            self._attempt_refresh()
+            return
+
+        self._refresh_guard = None
+        self._refresh_pending = False
+        self._show_error("the credential store is locked")
 
     def _on_refresh_done(self) -> None:
         self._refresh_pending = False
         self._refresh_worker = None
+        self._refresh_guard = None
         self.completeChanged.emit()
 
     def _show_error(self, message: str) -> None:
@@ -310,7 +331,7 @@ class _ConfirmPage(QWizardPage):
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 
-def _render_plan(plan) -> str:  # noqa: ANN001 - RestorePlan without import cycle
+def _render_plan(plan) -> str:  # noqa: ANN001
     lines = [
         f"device      : {plan.device.name}",
         f"target      : snapshot #{plan.target_snapshot.id} "
@@ -340,6 +361,7 @@ class RestoreWizard(QWizard):
         runner: BackupRunner,
         *,
         provider: CredentialProvider | None = None,
+        unlocker: Unlocker | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -348,8 +370,11 @@ class RestoreWizard(QWizard):
         self._device = device
         self._runner = runner
         self._provider = provider
+        self._unlocker = unlocker
         self._holder: dict = {}
         self._restore_worker: RestoreWorker | None = None
+        self._parked_workers: list[RestoreWorker] = []
+        self._restore_guard: RetryOnce | None = None
         self._restore_running: bool = False
 
         self.setWindowTitle(f"Restore — {device.name}")
@@ -357,7 +382,9 @@ class RestoreWizard(QWizard):
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
 
         self._snapshot_page = _SnapshotPage(db, device)
-        self._plan_page = _PlanPage(db, paths, device, runner, self._holder)
+        self._plan_page = _PlanPage(
+            db, paths, device, runner, self._holder, unlocker=unlocker,
+        )
         self._options_page = _OptionsPage(self._holder)
         self._confirm_page = _ConfirmPage(self._holder)
 
@@ -390,6 +417,7 @@ class RestoreWizard(QWizard):
         if self._restore_running:
             event.ignore()
             return
+        self._restore_worker = None
         super().closeEvent(event)
 
     def _on_page_changed(self, page_id: int) -> None:
@@ -454,18 +482,27 @@ class RestoreWizard(QWizard):
         acknowledged = self._plan_page.acknowledged()
         acknowledged_unverified = self._plan_page.acknowledged_unverified_ids()
 
-        # Resolve credentials: via the provider when one is available
-        # (production), else via read_credentials() as a last resort
-        # (demo mode and tests that pass provider=None).
+        # Specific-first: Locked -> unlock and retry once; NotFound -> its
+        # own message; generic CredentialError -> shown as-is.
         if self._provider is not None:
             try:
                 credentials = resolve_credentials(self._device, self._provider)
+            except CredentialStoreLocked as exc:
+                if self._restore_guard is None:
+                    self._restore_guard = RetryOnce()
+                if self._restore_guard.take() and self._unlocker is not None \
+                        and self._unlocker(self):
+                    self._start_restore()
+                    return
+                self._result_label.setText(
+                    redact(str(exc)) or "the credential store is locked"
+                )
+                return
+            except CredentialNotFound as exc:
+                self._result_label.setText(redact(str(exc)) or "")
+                return
             except CredentialError as exc:
-                # CredentialNotFound, CredentialStoreLocked, CredentialStoreError,
-                # WrongPassphrase, CredentialStoreUnavailable — every credential
-                # failure becomes a message on the result label. Do not crash
-                # the GUI thread. Unlock UX is M3.1-4h.
-                self._result_label.setText(str(exc))
+                self._result_label.setText(redact(str(exc)) or "")
                 return
         else:
             credentials = read_credentials(prompt_device=self._device.name)
@@ -478,45 +515,75 @@ class RestoreWizard(QWizard):
             state_dir=self._paths.state_dir,
             acknowledge_unverified_ids=acknowledged_unverified,
         )
-        worker.progress.connect(self._on_worker_progress)
-        worker.finished.connect(self._on_worker_finished)
-        worker.failed.connect(self._on_worker_failed)
-        worker.done.connect(self._on_worker_done)
-
         self._restore_worker = worker
+        worker.progress.connect(
+            guarded(self, worker, self._on_worker_progress, attr="_restore_worker")
+        )
+        worker.finished.connect(
+            guarded(self, worker, self._on_worker_finished, attr="_restore_worker")
+        )
+        worker.failed.connect(
+            guarded(self, worker, self._on_worker_failed, attr="_restore_worker")
+        )
+        worker.locked.connect(
+            guarded(self, worker, self._on_worker_locked, attr="_restore_worker")
+        )
+        worker.done.connect(
+            guarded(self, worker, self._on_worker_done, attr="_restore_worker")
+        )
+
         self._restore_running = True
         self._disable_navigation()
-
         worker.start()
 
     def _on_worker_progress(self, msg: str) -> None:
-        self._progress_label.setText(msg)
+        self._progress_label.setText(redact(msg) or "")
 
     def _on_worker_finished(self, outcome) -> None:  # noqa: ANN001
         self._result_label.setText(f"Restore finished: {outcome.value}")
 
     def _on_worker_failed(self, message: str) -> None:
+        safe = redact(message) or ""
         if "could not fetch live configuration" in message:
             self._result_label.setText(
                 f"Restore could not read {self._device.name}'s running "
-                f"configuration: {message}. Check connectivity and the "
+                f"configuration: {safe}. Check connectivity and the "
                 f"credentials, then retry. Nothing was sent to the device."
             )
         elif "device rejected command" in message:
             self._result_label.setText(
-                f"Restore stopped: the device rejected a command. {message}. "
+                f"Restore stopped: the device rejected a command. {safe}. "
                 f"The device may be in a partial state — inspect it and, if "
                 f"needed, use `tidemark restore resolve <attempt_id>`."
             )
         else:
             self._result_label.setText(
-                f"Restore ended: {message}. If the device is unreachable, "
+                f"Restore ended: {safe}. If the device is unreachable, "
                 f"reload it to roll back to the pre-restore startup-config."
             )
 
-    def _on_worker_done(self) -> None:
-        self._restore_running = False
+    def _on_worker_locked(self) -> None:
+        park_worker(self._restore_worker, self._parked_workers)
         self._restore_worker = None
+
+        if self._restore_guard is None:
+            self._restore_guard = RetryOnce()
+        if self._restore_guard.take() and self._unlocker is not None \
+                and self._unlocker(self):
+            self._start_restore()
+            return
+
+        self._restore_guard = None
+        self._restore_running = False
+        self._enable_navigation()
+        self._result_label.setText(
+            "the credential store is locked. Nothing was applied."
+        )
+
+    def _on_worker_done(self) -> None:
+        self._restore_worker = None
+        self._restore_guard = None
+        self._restore_running = False
         self._enable_navigation()
 
     def _disable_navigation(self) -> None:

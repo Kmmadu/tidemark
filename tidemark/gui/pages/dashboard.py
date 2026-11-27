@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Signal
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from tidemark.core.engine import BackupRunner
 from tidemark.gui.models.run_model import RunTableModel
+from tidemark.gui.unlock import RetryOnce, Unlocker, guarded, park_worker
 from tidemark.gui.widgets.stat_card import StatCard
 from tidemark.gui.workers.backup_worker import BackupWorker
 from tidemark.store.db import Database
@@ -21,16 +23,27 @@ from tidemark.store.repositories import DeviceRepo, RunRepo, SettingsRepo
 
 
 class DashboardPage(QWidget):
-    request_navigate = Signal(str)   # page name
+    request_navigate = Signal(str)
     started_backup = Signal()
 
-    def __init__(self, db: Database, runner: BackupRunner) -> None:
+    def __init__(
+        self,
+        db: Database,
+        runner: BackupRunner,
+        *,
+        unlocker: Unlocker | None = None,
+    ) -> None:
         super().__init__()
         self._db = db
         self._runner = runner
+        self._unlocker = unlocker
+        # ``self._worker`` is the identity guard for ``guarded``: any signal
+        # from a different worker object is dropped. Set before wiring,
+        # cleared on terminal events and in closeEvent.
         self._worker: BackupWorker | None = None
+        self._parked_workers: list[BackupWorker] = []
+        self._retry_guard: RetryOnce | None = None
 
-        # daemon banner (placeholder until M4 writes the setting)
         self._banner = QLabel("")
         self._banner.setStyleSheet(
             "background-color: #f4d03f; color: black; padding: 6px; border-radius: 6px;")
@@ -46,7 +59,6 @@ class DashboardPage(QWidget):
         header.addWidget(title)
         header.addWidget(subtitle)
 
-        # Stat cards
         self._devices_card = StatCard("Managed devices", "configured in inventory")
         self._backups_card = StatCard("Backup archives", "snapshots in git")
         self._last_card = StatCard("Last backup", "latest successful run")
@@ -63,7 +75,6 @@ class DashboardPage(QWidget):
         actions.addWidget(self._backup_all)
         actions.addStretch(1)
 
-        # Recent runs
         recent_label = QLabel("Recent runs")
         recent_label.setObjectName("title")
         self._recent = QTableView()
@@ -129,14 +140,57 @@ class DashboardPage(QWidget):
             return None
         return (row["started_at_utc"], row["status"])
 
+    # ── Backup all: guarded worker wiring ────────────────────────────────
+
     def _on_backup_all(self) -> None:
         self._backup_all.setEnabled(False)
-        self._worker = BackupWorker(self._runner)
-        self._worker.done.connect(self._on_worker_done)
-        self._worker.finished_all.connect(lambda _r: self.refresh())
-        self._worker.failed.connect(lambda msg: self._banner.setText(msg))
-        self._worker.run_all()
+        self._retry_guard = RetryOnce()
+        self._attempt_backup_all()
+
+    def _attempt_backup_all(self) -> None:
+        worker = BackupWorker(self._runner)
+        # Set BEFORE wiring so the first event from this worker passes the
+        # guard.
+        self._worker = worker
+
+        worker.done.connect(guarded(self, worker, self._on_worker_done))
+        worker.finished_all.connect(guarded(self, worker, self._on_worker_finished_all))
+        worker.failed.connect(guarded(self, worker, self._on_worker_failed))
+        worker.locked.connect(guarded(self, worker, self._on_worker_locked))
+        worker.run_all()
+
+    def _on_worker_finished_all(self, _results) -> None:  # noqa: ANN001
+        self.refresh()
+
+    def _on_worker_failed(self, msg: str) -> None:
+        self._banner.setText(msg)
+        self._banner.setVisible(True)
+
+    def _on_worker_locked(self) -> None:
+        # Park the old worker for disposal; clear ``self._worker`` so the
+        # old worker's queued ``done`` cannot re-enable the button or fire
+        # any other handler.
+        park_worker(self._worker, self._parked_workers)
+        self._worker = None
+
+        guard = self._retry_guard
+        if guard is not None and guard.take() and self._unlocker is not None \
+                and self._unlocker(self):
+            self._attempt_backup_all()
+            return
+
+        self._retry_guard = None
+        self._backup_all.setEnabled(True)
+        self._banner.setText("the credential store is locked")
+        self._banner.setVisible(True)
 
     def _on_worker_done(self) -> None:
+        self._worker = None
+        self._retry_guard = None
         self._backup_all.setEnabled(True)
         self.refresh()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
+        # Drop the guard so a late event from a live worker is dropped.
+        self._worker = None
+        super().closeEvent(event)

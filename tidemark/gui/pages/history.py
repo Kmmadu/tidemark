@@ -21,6 +21,7 @@ from tidemark.core.credentials import CredentialProvider
 from tidemark.core.engine import BackupRunner
 from tidemark.core.redact import redact_lines
 from tidemark.gui.models.snapshot_model import SnapshotTableModel
+from tidemark.gui.unlock import Unlocker
 from tidemark.gui.widgets.config_viewer import ConfigViewer
 from tidemark.gui.widgets.diff_viewer import DiffViewer
 from tidemark.gui.wizard.restore_wizard import RestoreWizard
@@ -38,12 +39,14 @@ class HistoryPage(QWidget):
         runner: BackupRunner,
         *,
         provider: CredentialProvider | None = None,
+        unlocker: Unlocker | None = None,
     ) -> None:
         super().__init__()
         self._db = db
         self._paths = paths
         self._runner = runner
         self._provider = provider
+        self._unlocker = unlocker
         self._config_repo = ConfigRepo(paths.configs_git_dir)
 
         title = QLabel("History")
@@ -201,11 +204,9 @@ class HistoryPage(QWidget):
         device = DeviceRepo(self._db).get_by_id(snap.device_id)
         if device is None:
             return
-        # `provider` is passed through; the wizard uses it to resolve
-        # credentials per device at apply time.
         wizard = RestoreWizard(
             self._db, self._paths, device, self._runner,
-            provider=self._provider, parent=self,
+            provider=self._provider, unlocker=self._unlocker, parent=self,
         )
         wizard.exec()
         self.refresh()

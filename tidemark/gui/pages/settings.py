@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from tidemark.gui.dialogs.credentials import CredentialsDialog
+from tidemark.gui.unlock import Unlocker
 from tidemark.store.db import Database
 from tidemark.store.paths import Paths
 from tidemark.store.repositories import SettingsRepo
@@ -27,10 +28,19 @@ TIMEZONES = ["System", "UTC"]
 
 
 class SettingsPage(QWidget):
-    def __init__(self, db: Database, paths: Paths) -> None:
+    def __init__(
+        self,
+        db: Database,
+        paths: Paths,
+        *,
+        store=None,
+        unlocker: Unlocker | None = None,
+    ) -> None:
         super().__init__()
         self._db = db
         self._paths = paths
+        self._store = store
+        self._unlocker = unlocker
         self._settings = SettingsRepo(db)
 
         title = QLabel("Settings")
@@ -104,14 +114,16 @@ class SettingsPage(QWidget):
         self._backend_label.setText(factory.get_configured_backend())
 
     def _on_manage_credentials(self) -> None:
-        dlg = CredentialsDialog(self._db, self._paths, self)
+        dlg = CredentialsDialog(
+            self._db, self._paths, self,
+            store=self._store, unlocker=self._unlocker,
+        )
         dlg.exec()
         self.refresh()
 
     def _on_raw_changed(self, _state: int) -> None:
         new_value = self._raw_check.isChecked()
         if new_value is False and self._store_raw_value is True:
-            # Turning redaction ON: confirm before applying.
             confirm = QMessageBox(self)
             confirm.setWindowTitle("Enable redaction?")
             confirm.setIcon(QMessageBox.Icon.Warning)
@@ -120,15 +132,15 @@ class SettingsPage(QWidget):
                 "replaced by <<TIDEMARK-REDACTED>>."
             )
             confirm.setInformativeText(
-                "Those snapshots cannot be restored. Existing snapshots "
-                "are not affected.\n\nEnable redaction?"
+                "Those snapshots cannot be restored. Earlier raw snapshots "
+                "on disk remain raw; this does not change them.\n\n"
+                "Enable redaction?"
             )
             confirm.setStandardButtons(
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
             confirm.setDefaultButton(QMessageBox.StandardButton.No)
             if confirm.exec() != QMessageBox.StandardButton.Yes:
-                # Decline: snap the checkbox back without re-firing.
                 self._raw_check.blockSignals(True)
                 self._raw_check.setChecked(self._store_raw_value)
                 self._raw_check.blockSignals(False)

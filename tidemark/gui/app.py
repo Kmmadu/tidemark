@@ -33,21 +33,30 @@ def _install_signal_handlers(app: QApplication) -> None:
 
 
 def _build_provider(paths, db):
-    """Return the credential provider for the GUI.
+    """Return ``(provider, store_or_none)`` for the GUI.
 
     Priority:
 
     1. If TIDEMARK_USER and TIDEMARK_PASS are both set in the environment,
        use a StaticCredentialProvider wrapping them. This is the GUI's
        equivalent of the CLI's `--use-env-credentials`, since the GUI has
-       no flag.
+       no flag. ``store_or_none`` is None (no store to unlock).
     2. Otherwise, open the store and wrap it in ``StoreCredentialProvider``.
        The store's own ``get`` returns a tuple and does not satisfy
        ``CredentialProvider``; the adapter is the only correct bridge.
+
+       - For the **file** backend, ``store_or_none`` is the live
+         ``EncryptedFileStore``. The store is opened with
+         ``NullPassphraseProvider`` so no ``getpass`` call happens on the
+         GUI thread; ``MainWindow.ensure_unlocked`` unlocks it with a masked
+         dialog before the first backup or restore.
+       - For the **keyring** backend, ``store_or_none`` is None: keyring is
+         always accessible, no unlock step exists.
+
        If the store cannot be opened (no keyring backend, or the file
        store is locked with no passphrase available), print a clear
-       message and return None. The caller exits — better than silently
-       degrading.
+       message and return (None, None). The caller exits — better than
+       silently degrading.
     """
     from tidemark.core.credentials import (
         Credentials,
@@ -58,12 +67,13 @@ def _build_provider(paths, db):
     env_pass = os.getenv("TIDEMARK_PASS")
     if env_user and env_pass:
         logger.info("using env credentials from TIDEMARK_USER/TIDEMARK_PASS")
-        return StaticCredentialProvider(Credentials(env_user, env_pass))
+        return StaticCredentialProvider(Credentials(env_user, env_pass)), None
 
     from tidemark.store.credentials import (
         CredentialStoreFactory,
         CredentialStoreUnavailable,
-        InteractivePassphraseProvider,
+        EncryptedFileStore,
+        NullPassphraseProvider,
         StoreCredentialProvider,
         passphrase_provider_from_env,
     )
@@ -71,7 +81,9 @@ def _build_provider(paths, db):
     factory = CredentialStoreFactory(paths.config_dir, db)
     provider = passphrase_provider_from_env()
     if provider is None:
-        provider = InteractivePassphraseProvider()
+        # File backend: no passphrase prompt on the GUI thread. The store
+        # raises CredentialStoreLocked on read until MainWindow unlocks it.
+        provider = NullPassphraseProvider()
     try:
         store = factory.open(passphrase_provider=provider)
     except CredentialStoreUnavailable as exc:
@@ -83,8 +95,10 @@ def _build_provider(paths, db):
             "  * run `tidemark credentials status` to see what's configured.",
             file=sys.stderr,
         )
-        return None
-    return StoreCredentialProvider(store)
+        return None, None
+
+    store_for_unlock = store if isinstance(store, EncryptedFileStore) else None
+    return StoreCredentialProvider(store), store_for_unlock
 
 
 def build_runners(paths, db, provider):
@@ -140,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         paths = default_paths()
         provider = None  # unused in demo mode
         tester = runner
+        store = None
     else:
         paths = default_paths()
         paths.ensure_dirs()
@@ -147,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         migrate(db)
         ConfigRepo(paths.configs_git_dir)
 
-        provider = _build_provider(paths, db)
+        provider, store = _build_provider(paths, db)
         if provider is None:
             # _build_provider already printed the reason.
             return 1
@@ -162,7 +177,8 @@ def main(argv: list[str] | None = None) -> int:
     _install_signal_handlers(app)
 
     window = MainWindow(
-        db, paths, runner, tester=tester, provider=provider, demo=demo,
+        db, paths, runner, tester=tester, provider=provider,
+        store=store, demo=demo,
     )
     window.show()
     return app.exec()

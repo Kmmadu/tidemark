@@ -11,6 +11,7 @@ from tidemark.store.credentials import (
     CredentialStoreFactory,
     CredentialStoreUnavailable,
     EncryptedFileStore,
+    NullPassphraseProvider,
     StaticPassphraseProvider,
     WrongPassphrase,
 )
@@ -103,4 +104,68 @@ def test_env_override_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     store = factory.open(passphrase_provider=StaticPassphraseProvider("p"))
     store.set("default", "u", "p")
     assert store.get("default") == ("u", "p")
+    db.close()
+
+
+# ── 4h: EncryptedFileStore.unlock() ────────────────────────────────────────
+
+def test_unlock_rejects_empty_passphrase(tmp_path: Path) -> None:
+    """``unlock()`` refuses empty, whether the file exists or not.
+
+    Empty is not a wrong passphrase; it is a call-site bug. Both the
+    existing-file path and the brand-new-file path must refuse it, so a
+    caller that bypasses the GUI dialog cannot create an unrecoverable
+    ``credentials.enc`` encrypted with an empty passphrase.
+    """
+    db = Database(tmp_path / "t.db")
+    migrate(db)
+
+    seed = EncryptedFileStore(
+        tmp_path / "creds.enc", StaticPassphraseProvider("correct"), db,
+    )
+    seed.set("default", "u", "p")
+
+    store = EncryptedFileStore(
+        tmp_path / "creds.enc", NullPassphraseProvider(), db,
+    )
+    with pytest.raises(ValueError, match="passphrase must be non-empty"):
+        store.unlock("")
+    assert store._derived_key is None  # noqa: SLF001
+    assert store._cached_salt is None  # noqa: SLF001
+
+    fresh_path = tmp_path / "new.enc"
+    fresh = EncryptedFileStore(fresh_path, NullPassphraseProvider(), db)
+    with pytest.raises(ValueError, match="passphrase must be non-empty"):
+        fresh.unlock("")
+    assert not fresh_path.exists()
+    db.close()
+
+
+def test_unlock_then_get_roundtrip(tmp_path: Path) -> None:
+    """After ``unlock()`` a null-provider store can read: the cached key is
+    what makes the store usable from any thread without re-prompting.
+
+    This is the behaviour the GUI depends on: unlock once on the GUI thread,
+    then worker threads read without a passphrase provider.
+    """
+    db = Database(tmp_path / "t.db")
+    migrate(db)
+
+    seed = EncryptedFileStore(
+        tmp_path / "creds.enc", StaticPassphraseProvider("correct"), db,
+    )
+    seed.set("default", "alice", "s3cret")
+
+    store = EncryptedFileStore(
+        tmp_path / "creds.enc", NullPassphraseProvider(), db,
+    )
+    from tidemark.core.credentials import CredentialStoreLocked
+    with pytest.raises(CredentialStoreLocked):
+        store.get("default")
+
+    store.unlock("correct")
+    assert store.get("default") == ("alice", "s3cret")
+
+    store.set("other", "bob", "hunter2")
+    assert store.get("other") == ("bob", "hunter2")
     db.close()

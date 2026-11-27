@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Signal
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -20,6 +21,7 @@ from tidemark.core.models import Device
 from tidemark.gui.dialogs.device_edit import DeviceEditDialog
 from tidemark.gui.dialogs.import_yaml import ImportYamlDialog
 from tidemark.gui.models.device_model import DeviceTableModel
+from tidemark.gui.unlock import RetryOnce, Unlocker, guarded, park_worker
 from tidemark.gui.workers.backup_worker import BackupWorker
 from tidemark.store.db import Database
 from tidemark.store.repositories import DeviceRepo, RunRepo
@@ -34,11 +36,21 @@ class DevicesPage(QWidget):
         runner: BackupRunner,
         *,
         tester: BackupRunner | None = None,
+        unlocker: Unlocker | None = None,
     ) -> None:
         super().__init__()
         self._db = db
-        self._runner = runner            # persisting: Backup now
+        self._runner = runner
         self._tester = tester if tester is not None else runner
+        self._unlocker = unlocker
+        # Two independent workers: backup and test. Each has its own guard.
+        self._backup_worker: BackupWorker | None = None
+        self._test_worker: BackupWorker | None = None
+        self._parked_workers: list[BackupWorker] = []
+        self._backup_guard: RetryOnce | None = None
+        self._test_guard: RetryOnce | None = None
+        self._backup_device: Device | None = None
+        self._test_device: Device | None = None
 
         title = QLabel("Devices")
         title.setObjectName("title")
@@ -144,31 +156,142 @@ class DevicesPage(QWidget):
         DeviceRepo(self._db).delete(device.id or 0)
         self.refresh()
 
+    # ── Backup now: guarded wiring ───────────────────────────────────────
+
     def _on_backup(self) -> None:
         device = self._selected_device()
         if device is None:
             return
+        self._backup_btn.setEnabled(False)
+        self._backup_device = device
+        self._backup_guard = RetryOnce()
+        self._attempt_backup()
+
+    def _attempt_backup(self) -> None:
+        device = self._backup_device
+        if device is None:
+            return
         worker = BackupWorker(self._runner, device)
-        worker.finished_one.connect(lambda _r: self.refresh())
-        worker.failed.connect(lambda msg: QMessageBox.warning(self, "Backup failed", msg))
+        self._backup_worker = worker
+        worker.finished_one.connect(
+            guarded(self, worker, self._on_backup_finished_one, attr="_backup_worker")
+        )
+        worker.failed.connect(
+            guarded(self, worker, self._on_backup_failed, attr="_backup_worker")
+        )
+        worker.locked.connect(
+            guarded(self, worker, self._on_backup_locked, attr="_backup_worker")
+        )
+        worker.done.connect(
+            guarded(self, worker, self._on_backup_done, attr="_backup_worker")
+        )
         worker.run_one()
         self.started_backup.emit()
+
+    def _on_backup_finished_one(self, _result) -> None:  # noqa: ANN001
+        self.refresh()
+
+    def _on_backup_failed(self, msg: str) -> None:
+        QMessageBox.warning(self, "Backup failed", msg)
+
+    def _on_backup_locked(self) -> None:
+        park_worker(self._backup_worker, self._parked_workers)
+        self._backup_worker = None
+
+        guard = self._backup_guard
+        if guard is not None and guard.take() and self._unlocker is not None \
+                and self._unlocker(self):
+            self._attempt_backup()
+            return
+
+        self._backup_guard = None
+        self._backup_device = None
+        self._backup_btn.setEnabled(True)
+        QMessageBox.warning(
+            self, "Backup cancelled",
+            "the credential store is locked. Nothing was backed up.",
+        )
+
+    def _on_backup_done(self) -> None:
+        self._backup_worker = None
+        self._backup_guard = None
+        self._backup_device = None
+        self._backup_btn.setEnabled(True)
+
+    # ── Test connection: guarded wiring ──────────────────────────────────
 
     def _on_test(self) -> None:
         device = self._selected_device()
         if device is None:
             return
-        # Tester: DirectBackupRunner. No snapshot is written.
+        self._test_btn.setEnabled(False)
+        self._test_device = device
+        self._test_guard = RetryOnce()
+        self._attempt_test()
+
+    def _attempt_test(self) -> None:
+        device = self._test_device
+        if device is None:
+            return
         worker = BackupWorker(self._tester, device)
+        self._test_worker = worker
         worker.finished_one.connect(
-            lambda r: QMessageBox.information(
-                self, "Test connection",
-                f"Connected to {device.name}. "
-                f"Config length: {len(r.normalised_text or '')} characters."))
-        worker.failed.connect(lambda msg: QMessageBox.warning(self, "Test failed", msg))
+            guarded(self, worker, self._on_test_finished, attr="_test_worker")
+        )
+        worker.failed.connect(
+            guarded(self, worker, self._on_test_failed, attr="_test_worker")
+        )
+        worker.locked.connect(
+            guarded(self, worker, self._on_test_locked, attr="_test_worker")
+        )
+        worker.done.connect(
+            guarded(self, worker, self._on_test_done, attr="_test_worker")
+        )
         worker.run_one()
+
+    def _on_test_finished(self, result) -> None:  # noqa: ANN001
+        device = self._test_device
+        name = device.name if device is not None else "device"
+        QMessageBox.information(
+            self, "Test connection",
+            f"Connected to {name}. "
+            f"Config length: {len(result.normalised_text or '')} characters.",
+        )
+
+    def _on_test_failed(self, msg: str) -> None:
+        QMessageBox.warning(self, "Test failed", msg)
+
+    def _on_test_locked(self) -> None:
+        park_worker(self._test_worker, self._parked_workers)
+        self._test_worker = None
+
+        guard = self._test_guard
+        if guard is not None and guard.take() and self._unlocker is not None \
+                and self._unlocker(self):
+            self._attempt_test()
+            return
+
+        self._test_guard = None
+        self._test_device = None
+        self._test_btn.setEnabled(True)
+        # Cancelled, not failed: distinct message.
+        QMessageBox.warning(
+            self, "Test cancelled",
+            "the credential store is locked. The device was not contacted.",
+        )
+
+    def _on_test_done(self) -> None:
+        self._test_worker = None
+        self._test_guard = None
+        self._test_device = None
+        self._test_btn.setEnabled(True)
 
     def _on_import(self) -> None:
         dlg = ImportYamlDialog(self._db, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.refresh()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
+        self._backup_worker = None
+        self._test_worker = None
+        super().closeEvent(event)

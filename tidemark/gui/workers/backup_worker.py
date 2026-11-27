@@ -3,6 +3,14 @@ Runs backups off the GUI thread via ``QThreadPool``.
 
 Uses the ``BackupRunner`` protocol exactly as M2a shipped it. ``DirectBackupRunner``
 is passed by default; M4's ``DaemonBackupRunner`` will be a drop-in.
+
+M3.1-4h:
+- New ``locked`` signal. When the runner raises ``CredentialStoreLocked``
+  (file-backend store not yet unlocked), the worker emits ``locked`` and
+  ``done`` — not ``failed``. The page that created the worker connects
+  ``locked`` to a handler that calls ``MainWindow.ensure_unlocked`` and
+  retries the run exactly once. Emitting ``failed`` here would show one
+  error per device; the whole run is aborted and retried as a unit instead.
 """
 
 from __future__ import annotations
@@ -12,6 +20,7 @@ from collections.abc import Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
+from tidemark.core.credentials import CredentialStoreLocked
 from tidemark.core.engine import BackupRunner
 from tidemark.core.models import BackupResult, Device
 from tidemark.core.progress import ProgressEvent
@@ -22,6 +31,7 @@ class _Signals(QObject):
     finished_one = Signal(object)   # BackupResult
     finished_all = Signal(list)     # list[BackupResult]
     failed = Signal(str)
+    locked = Signal()
     done = Signal()
 
 
@@ -62,6 +72,10 @@ class BackupWorker(QObject):
         return self._signals.failed
 
     @property
+    def locked(self):  # noqa: ANN201
+        return self._signals.locked
+
+    @property
     def done(self):  # noqa: ANN201
         return self._signals.done
 
@@ -82,6 +96,10 @@ class BackupWorker(QObject):
                     cancel_event=self._cancel,
                 )
                 self._signals.finished_one.emit(result)
+            except CredentialStoreLocked:
+                # The store is locked. Abort the action; the page shows the
+                # unlock dialog and retries once. No per-device failure.
+                self._signals.locked.emit()
             except Exception as exc:  # noqa: BLE001
                 self._signals.failed.emit(str(exc))
             finally:
@@ -97,6 +115,10 @@ class BackupWorker(QObject):
                     cancel_event=self._cancel,
                 )
                 self._signals.finished_all.emit(results)
+            except CredentialStoreLocked:
+                # Same rationale as run_one. The runner aborts the whole run
+                # on a locked store, so a single ``locked`` emit is correct.
+                self._signals.locked.emit()
             except Exception as exc:  # noqa: BLE001
                 self._signals.failed.emit(str(exc))
             finally:
