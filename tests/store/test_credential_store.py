@@ -169,3 +169,89 @@ def test_unlock_then_get_roundtrip(tmp_path: Path) -> None:
     store.set("other", "bob", "hunter2")
     assert store.get("other") == ("bob", "hunter2")
     db.close()
+
+
+# ── 4h-3a: EncryptedFileStore.create() and deep empty-passphrase guard ────
+
+def test_create_writes_file_and_unlocks(tmp_path: Path) -> None:
+    """``create()`` writes an empty credentials file atomically and leaves
+    the store unlocked under the new passphrase.
+
+    Before ``create()`` the path does not exist and the store cannot read.
+    After ``create()`` the path exists, is 0600, and ``set``/``get`` work
+    without a passphrase provider (the key is cached). A second ``create()``
+    on the same path raises ``ValueError``; the operation is not idempotent,
+    because overwriting a credentials file with a fresh salt would destroy
+    every stored ref.
+    """
+    db = Database(tmp_path / "t.db")
+    migrate(db)
+    path = tmp_path / "creds.enc"
+
+    store = EncryptedFileStore(path, NullPassphraseProvider(), db)
+    assert not path.exists()
+
+    store.create("correct")
+
+    assert path.exists()
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+    # The file is an empty payload: zero credentials, no secret written.
+    store.set("default", "u", "p")
+    assert store.get("default") == ("u", "p")
+
+    # A second store opened with the passphrase can read what the first
+    # wrote. That is the actual guarantee: the key material is in the file,
+    # not only in the first store's cache.
+    second = EncryptedFileStore(
+        path, StaticPassphraseProvider("correct"), db,
+    )
+    assert second.get("default") == ("u", "p")
+
+    # A wrong passphrase cannot read it.
+    third = EncryptedFileStore(
+        path, StaticPassphraseProvider("wrong"), db,
+    )
+    with pytest.raises(WrongPassphrase):
+        third.get("default")
+
+    # create() is not idempotent.
+    with pytest.raises(ValueError, match="already exists"):
+        store.create("another")
+    db.close()
+
+
+def test_create_rejects_empty_passphrase(tmp_path: Path) -> None:
+    """``create("")`` raises ``ValueError`` before any file is written."""
+    db = Database(tmp_path / "t.db")
+    migrate(db)
+    path = tmp_path / "creds.enc"
+    store = EncryptedFileStore(path, NullPassphraseProvider(), db)
+
+    with pytest.raises(ValueError, match="passphrase must be non-empty"):
+        store.create("")
+    assert not path.exists()
+    db.close()
+
+
+def test_static_provider_empty_passphrase_rejected(tmp_path: Path) -> None:
+    """An empty passphrase is rejected at key derivation for ANY provider.
+
+    Claude's 4h-2 point 5: the guard cannot live only in ``unlock()``.
+    ``StaticPassphraseProvider("")`` through ``set`` or ``get`` must not
+    silently derive a key from the empty string and write or read a
+    ``credentials.enc`` under it.
+
+    This test uses ``set`` on a fresh path, so it exercises the
+    ``_derive_key`` path via ``_write_payload`` -> ``_derive_key``. The
+    ValueError comes from the derivation guard, not from ``unlock()``.
+    """
+    db = Database(tmp_path / "t.db")
+    migrate(db)
+    path = tmp_path / "creds.enc"
+    store = EncryptedFileStore(path, StaticPassphraseProvider(""), db)
+
+    with pytest.raises(ValueError, match="passphrase must be non-empty"):
+        store.set("default", "u", "p")
+    assert not path.exists()
+    db.close()

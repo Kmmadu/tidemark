@@ -32,9 +32,7 @@ Index drift rules:
   happens between the two, the secret exists but is not listed. Recoverable
   via ``reconcile()``.
 - ``delete(ref)``: remove the secret first, then the index row **only if the
-  row's backend matches this store's backend**. This is what makes
-  ``migrate-keyring-to-file`` (which is ``set`` on the new backend, then
-  ``delete`` on the old) not erase the row the ``set`` just wrote.
+  row's backend matches this store's backend**.
 - A crash between "secret removed" and "index removed" leaves an index row
   without a secret. ``check`` reports it; ``reconcile`` removes it.
 
@@ -53,12 +51,23 @@ M3.1-4h:
 - ``EncryptedFileStore.unlock(passphrase)`` derives the key from the
   supplied passphrase, decrypts the payload once to prove correctness, and
   caches the derived key. After a successful ``unlock()``, ``get``/``set``/
-  ``delete`` work from any thread without prompting. ``WrongPassphrase``
-  is raised on a bad passphrase; the cache is invalidated in that case so
-  no half-derived key remains.
+  ``delete`` work from any thread without prompting.
 - ``CredentialStoreLocked`` is imported from ``tidemark.core.credentials``
   and re-exported. It moved to core so ``core.engine`` can raise it from
   ``run_many`` without importing store.
+
+M3.1-4h-3a:
+- ``EncryptedFileStore.create(passphrase)`` writes a new empty credential
+  file atomically (tmp+rename+fsync) and leaves the store unlocked under
+  the new passphrase. Rejects empty and rejects an existing file. This is
+  the create flow's actual write; before this, ``_create_passphrase`` in
+  the dialog called ``unlock()`` on a throwaway instance and produced no
+  file.
+- ``_derive_key`` rejects an empty passphrase from any provider. The
+  guard that lived only in ``unlock()`` was not enough: a
+  ``StaticPassphraseProvider("")`` reached ``set``/``get`` and derived a
+  key from the empty string. Now the guard is at derivation, which every
+  code path passes through.
 """
 
 from __future__ import annotations
@@ -88,9 +97,6 @@ from tidemark.core.credentials import (
 )
 from tidemark.store.db import Database
 
-# Re-export for callers that import from this module. Keeping the exception
-# in core.credentials is what lets core.engine raise it without importing
-# store.
 __all__ = [
     "CredentialError",
     "CredentialNotFound",
@@ -117,7 +123,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
-# ── Public exceptions (defined here, subclasses of CredentialStoreError) ───
+# ── Public exceptions (subclasses of CredentialError) ──────────────────────
 
 class CredentialStoreError(CredentialError):
     """Base class for store-side credential errors.
@@ -125,10 +131,9 @@ class CredentialStoreError(CredentialError):
     Inherits from ``CredentialError`` (core) so a single
     ``except CredentialError`` in the GUI catches ``CredentialStoreLocked``,
     ``CredentialStoreError``, ``WrongPassphrase``, ``CredentialStoreUnavailable``
-    and ``CredentialNotFound`` in one place. Callers that want to handle
-    only store-layer failures (a working store, not a locked one) continue
-    to catch ``CredentialStoreError``.
+    and ``CredentialNotFound`` in one place.
     """
+
 
 class CredentialStoreUnavailable(CredentialStoreError):
     """Raised when the configured store cannot be used."""
@@ -276,7 +281,6 @@ class KeyringStore:
 
     def set(self, ref: str, username: str, password: str) -> None:
         _validate_ref(ref)
-        # Secret first, then index.
         keyring.set_password(
             _KEYRING_SERVICE, ref,
             json.dumps({"username": username, "password": password}),
@@ -288,7 +292,6 @@ class KeyringStore:
             keyring.delete_password(_KEYRING_SERVICE, ref)
         except keyring.errors.PasswordDeleteError:
             pass
-        # Index only if it points at *this* backend.
         _index_remove_if_backend(self._db, ref, self.kind)
 
     def list_refs(self) -> list[str]:
@@ -365,11 +368,24 @@ class EncryptedFileStore:
         self._key_lock = threading.Lock()
 
     def _derive_key(self, salt: bytes) -> bytes:
+        """Derive the Fernet key, caching by salt.
+
+        The passphrase returned by ``self._passphrase_provider()`` must be
+        non-empty. Empty passphrases are rejected here, not only in
+        ``unlock()``, because every read and write path goes through this
+        method: a ``StaticPassphraseProvider("")`` used to reach ``set``
+        and ``get`` and derive a key from the empty string. The frozen rule
+        "no empty passphrase" has to hold for every provider, or it holds
+        for none.
+        """
         with self._key_lock:
             if self._cached_salt == salt and self._derived_key is not None:
                 return self._derived_key
+            passphrase = self._passphrase_provider()
+            if not passphrase:
+                raise ValueError("passphrase must be non-empty")
             kdf = Scrypt(salt=salt, length=32, n=2 ** _N_LOG2, r=_R, p=_P)
-            raw = kdf.derive(self._passphrase_provider().encode("utf-8"))
+            raw = kdf.derive(passphrase.encode("utf-8"))
             self._derived_key = base64.urlsafe_b64encode(raw)
             self._cached_salt = salt
             return self._derived_key
@@ -378,6 +394,78 @@ class EncryptedFileStore:
         with self._key_lock:
             self._derived_key = None
             self._cached_salt = None
+
+    def create(self, passphrase: str) -> None:
+        """Write a new, empty ``credentials.enc`` and unlock under it.
+
+        Rejects an empty passphrase and rejects an existing file. Not
+        idempotent: overwriting a credentials file with a fresh salt would
+        destroy every stored ref, so a second ``create()`` is a bug, not a
+        reset.
+
+        The write is atomic (tmp+rename+fsync) and holds the same file lock
+        as ``set``/``delete``. On success the derived key and salt are
+        cached, so the caller can immediately call ``set()`` without a
+        second prompt. If the write fails midway the temporary file is
+        removed and the path is unchanged.
+        """
+        if not passphrase:
+            raise ValueError("passphrase must be non-empty")
+        if self._path.exists():
+            raise ValueError(
+                f"{self._path} already exists; refusing to overwrite a "
+                f"credential file. Delete it explicitly if that is the "
+                f"intent."
+            )
+
+        salt = os.urandom(_SALT_LEN)
+        kdf = Scrypt(salt=salt, length=32, n=2 ** _N_LOG2, r=_R, p=_P)
+        raw = kdf.derive(passphrase.encode("utf-8"))
+        key = base64.urlsafe_b64encode(raw)
+
+        payload = {"version": _VERSION, "credentials": {}}
+        token = Fernet(key).encrypt(json.dumps(payload).encode("utf-8"))
+        header = (
+            _MAGIC
+            + bytes([_VERSION])
+            + _KDF.ljust(6, b"\x00")
+            + bytes([_N_LOG2, _R, _P])
+            + salt
+            + struct.pack(">I", len(token))
+        )
+
+        lock = self._path.with_suffix(self._path.suffix + ".lock")
+        lock.touch(exist_ok=True)
+        with lock.open("rb") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                tmp = self._path.with_name(
+                    f".{self._path.name}.{uuid.uuid4().hex}.tmp"
+                )
+                try:
+                    fd = os.open(
+                        tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                    )
+                    try:
+                        os.write(fd, header + token)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    os.replace(tmp, self._path)
+                    dfd = os.open(self._path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(dfd)
+                    finally:
+                        os.close(dfd)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink(missing_ok=True)
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+        with self._key_lock:
+            self._derived_key = key
+            self._cached_salt = salt
 
     def unlock(self, passphrase: str) -> None:
         """Derive the key from ``passphrase``, prove it decrypts, cache it.
@@ -395,9 +483,12 @@ class EncryptedFileStore:
         is unrecoverable if the machine is compromised, and there is no
         legitimate reason to allow it.
 
-        If the file does not exist (a brand-new store), there is nothing to
-        prove yet: the passphrase is accepted, the key is derived and cached
-        against a fresh salt, and the first ``set`` writes the file.
+        If the file does not exist (a brand-new store), use ``create()``
+        instead: ``unlock()`` on a missing file is not a create. The
+        no-file branch below is kept as a defensive path for the specific
+        case where a caller wants to bind a key to a file that will be
+        written later by ``set`` on a store whose provider is non-empty.
+        The GUI uses ``create()`` for the first-time case.
         """
         if not passphrase:
             raise ValueError("passphrase must be non-empty")
@@ -564,9 +655,9 @@ class StoreCredentialProvider:
     """Adapt a ``CredentialStore`` to the ``CredentialProvider`` Protocol.
 
     Only ``CredentialNotFound`` becomes ``None``. ``WrongPassphrase``,
-    ``CredentialStoreLocked`` and every other ``CredentialStoreError``
-    propagate unchanged, so the GUI can prompt (M3.1-4h) instead of treating
-    an unlock failure as a missing ref.
+    ``CredentialStoreLocked`` and every other ``CredentialError`` propagate
+    unchanged, so the GUI can prompt instead of treating an unlock failure
+    as a missing ref.
     """
 
     def __init__(self, store: CredentialStore) -> None:
@@ -597,9 +688,7 @@ class CredentialStoreFactory:
     """Open the configured credential store.
 
     Selection is **sticky**: the backend chosen on first successful open is
-    recorded in ``settings`` and reused. An explicit
-    ``TIDEMARK_CREDENTIAL_STORE=file|keyring`` env var overrides the setting
-    for the current process only.
+    recorded in ``settings`` and reused.
     """
 
     def __init__(self, config_dir: Path, db: Database) -> None:
@@ -693,13 +782,6 @@ def reconcile(store: CredentialStore, db: Database) -> list[str]:
 
     Called when a store is opened or unlocked, to backfill the index for
     credentials saved before the index existed.
-
-    Candidates: ``{"default"}`` plus every device's ``credential_ref``.
-    For each, call ``store.get`` — success ⇒ upsert index; ``CredentialNotFound``
-    ⇒ leave as-is (nothing to remove unless a stale index row exists, which
-    reconcile does not touch — ``check`` reports it, ``set``/``delete`` fix it).
-
-    Returns the list of refs actually indexed by this call.
     """
     rows = db.conn.execute(
         "SELECT DISTINCT credential_ref FROM devices WHERE credential_ref IS NOT NULL"
