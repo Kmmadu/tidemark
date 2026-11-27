@@ -1,4 +1,21 @@
-"""Credentials dialog: backend, change-passphrase, reindex, and per-ref editor."""
+"""Credentials dialog: backend, change-passphrase, reindex, and per-ref editor.
+
+M3.1-4h-3b:
+- Requires an injected store. The ``sys.modules`` fallback was a hack and a
+  spoofable one; tests inject a store explicitly.
+- ``_on_change_passphrase`` rekeys on the live store, then drops the cache
+  and re-unlocks under the new passphrase, so the next ``set`` writes under
+  the new key. The earlier version rekeyed a throwaway instance and left
+  the live store's cache holding the old key.
+- ``_create_passphrase`` calls the shared ``create_passphrase`` helper;
+  before this it called ``unlock`` on a throwaway, produced no file, and
+  reported success.
+- Every ``except CredentialStoreError`` becomes ``except CredentialError``
+  so ``CredentialStoreLocked`` (which lives in core under ``CredentialError``)
+  is caught. On a locked store, the unlocker is called once and the
+  operation retried; if the unlocker is missing or returns False, the
+  locked message is shown.
+"""
 
 from __future__ import annotations
 
@@ -18,13 +35,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from tidemark.gui.unlock import Unlocker
+from tidemark.core.credentials import CredentialError, CredentialStoreLocked
+from tidemark.gui.unlock import RetryOnce, Unlocker, create_passphrase
 from tidemark.store.credentials import (
     CredentialStore,
-    CredentialStoreError,
     CredentialStoreFactory,
-    CredentialStoreUnavailable,
-    EncryptedFileStore,
     StaticPassphraseProvider,
     WrongPassphrase,
     probe_keyring,
@@ -32,9 +47,6 @@ from tidemark.store.credentials import (
 )
 from tidemark.store.db import Database
 from tidemark.store.paths import Paths
-
-_FILE_NAME = "credentials.enc"
-_CREATE_MAX_MISMATCHES = 10  # safety bound; the user can always cancel
 
 
 class CredentialsDialog(QDialog):
@@ -44,10 +56,15 @@ class CredentialsDialog(QDialog):
         paths: Paths,
         parent=None,
         *,
-        store: CredentialStore | None = None,
+        store: CredentialStore,
         unlocker: Unlocker | None = None,
     ) -> None:
         super().__init__(parent)
+        if store is None:
+            raise RuntimeError(
+                "CredentialsDialog requires an injected store; the "
+                "standalone fallback was removed in 4h-3b."
+            )
         self._db = db
         self._paths = paths
         self._store = store
@@ -55,7 +72,6 @@ class CredentialsDialog(QDialog):
         self.setWindowTitle("Credentials")
         self.resize(600, 480)
 
-        # ── Backend selection ─────────────────────────────────────────────
         backend_group = QGroupBox("Backend")
         backend_form = QFormLayout(backend_group)
 
@@ -88,7 +104,6 @@ class CredentialsDialog(QDialog):
         row.addWidget(self._change_pw)
         backend_form.addRow(row)
 
-        # ── Per-ref editor ────────────────────────────────────────────────
         refs_group = QGroupBox("Credential refs")
         refs_layout = QVBoxLayout(refs_group)
 
@@ -121,7 +136,6 @@ class CredentialsDialog(QDialog):
         refs_layout.addLayout(form)
         refs_layout.addLayout(btn_row)
 
-        # ── Dialog buttons ────────────────────────────────────────────────
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.accept)
@@ -133,48 +147,53 @@ class CredentialsDialog(QDialog):
 
         self._reload_refs()
 
+    # ── Helpers ──────────────────────────────────────────────────────────
+
+    def _with_unlock(self, action) -> bool:  # noqa: ANN001
+        """Run ``action``; on CredentialStoreLocked, prompt once and retry.
+
+        The prompt is the injected ``self._unlocker``; if none is set, the
+        locked message is shown and ``action`` is not retried. A second
+        locked result after a successful unlock is final.
+        """
+        guard = RetryOnce()
+        try:
+            action()
+            return True
+        except CredentialStoreLocked:
+            pass
+        except CredentialError as exc:
+            QMessageBox.warning(self, "Credentials error", str(exc))
+            return False
+
+        if self._unlocker is None:
+            QMessageBox.warning(
+                self, "Credentials locked", "the credential store is locked",
+            )
+            return False
+        if not guard.take() or not self._unlocker(self):
+            return False
+        try:
+            action()
+            return True
+        except CredentialError as exc:
+            QMessageBox.warning(self, "Credentials error", str(exc))
+            return False
+
+    # ── Actions ──────────────────────────────────────────────────────────
+
     def _reload_refs(self) -> None:
         self._refs.clear()
-        store = self._store_for_use()
-        if store is None:
-            return
-        try:
-            for ref in store.list_refs():
+
+        def _load() -> None:
+            for ref in self._store.list_refs():
                 self._refs.addItem(ref)
-        except CredentialStoreError:
-            # Leave the list as-is; the user can still fix the backend.
-            pass
+
+        self._with_unlock(_load)
 
     def _on_ref_selected(self, ref: str) -> None:
         if ref:
             self._ref_input.setText(ref)
-
-    def _store_for_use(self) -> CredentialStore | None:
-        """Return the injected store if one was provided; otherwise fail.
-
-        The dialog always receives the live store from ``SettingsPage`` in
-        production. The fallback that opens a fresh store is **test-only**:
-        a fresh ``EncryptedFileStore`` opened with an empty passphrase would
-        allow this dialog to create a ``credentials.enc`` that nobody can
-        recover, and that path must not be reachable outside a test run.
-
-        Detected by ``pytest`` being importable and loaded. If a future
-        automated (non-pytest) caller wants the standalone dialog, it must
-        construct the dialog with an injected store; that is the whole point
-        of the injection.
-        """
-        if self._store is not None:
-            return self._store
-        import sys
-        if "pytest" not in sys.modules:
-            raise RuntimeError(
-                "CredentialsDialog requires an injected store outside tests"
-            )
-        factory = CredentialStoreFactory(self._paths.config_dir, self._db)
-        try:
-            return factory.open(passphrase_provider=StaticPassphraseProvider(""))
-        except CredentialStoreUnavailable:
-            return None
 
     def _on_save_backend(self) -> None:
         factory = CredentialStoreFactory(self._paths.config_dir, self._db)
@@ -183,31 +202,38 @@ class CredentialsDialog(QDialog):
         self._reload_refs()
 
     def _on_reindex(self) -> None:
-        store = self._store_for_use()
-        if store is None:
-            QMessageBox.warning(
-                self, "Credentials unavailable",
-                "the credential store is not available",
-            )
-            return
-        try:
-            indexed = reconcile(store, self._db)
-        except CredentialStoreError as exc:
-            QMessageBox.warning(self, "Reindex failed", str(exc))
-            return
-        if not indexed:
-            QMessageBox.information(self, "Reindex", "Nothing to reindex.")
-        else:
-            QMessageBox.information(
-                self, "Reindex",
-                f"Indexed {len(indexed)} ref(s): {', '.join(indexed)}",
-            )
+        result: dict[str, int] = {"n": -1}
+
+        def _do() -> None:
+            indexed = reconcile(self._store, self._db)
+            result["n"] = len(indexed)
+            if not indexed:
+                QMessageBox.information(self, "Reindex", "Nothing to reindex.")
+            else:
+                QMessageBox.information(
+                    self, "Reindex",
+                    f"Indexed {len(indexed)} ref(s): {', '.join(indexed)}",
+                )
+
+        self._with_unlock(_do)
         self._reload_refs()
 
     def _on_change_passphrase(self) -> None:
-        file_path = self._paths.config_dir / _FILE_NAME
+        """Rekey the live store, then re-unlock under the new passphrase.
+
+        The earlier version created a fresh ``EncryptedFileStore`` and
+        rekeyed that. The live store kept its old cached key and the next
+        ``set`` would have written the old key's ciphertext over a file
+        that only the new passphrase could open. Here the rekey runs on
+        ``self._store`` so the object the app uses is the object that gets
+        the new salt and key. ``unlock(new)`` afterwards installs the new
+        key in the cache, so the next read/write does not prompt again.
+        """
+        file_path = self._paths.config_dir / "credentials.enc"
         if not file_path.exists():
-            self._create_passphrase(file_path)
+            if not create_passphrase(self, self._store):
+                return
+            self._reload_refs()
             return
 
         current, ok = QInputDialog.getText(
@@ -232,11 +258,8 @@ class CredentialsDialog(QDialog):
             QMessageBox.warning(self, "Mismatch", "Passphrases do not match.")
             return
 
-        store = EncryptedFileStore(
-            file_path, StaticPassphraseProvider(current), self._db,
-        )
         try:
-            store.rekey(
+            self._store.rekey(
                 StaticPassphraseProvider(current),
                 StaticPassphraseProvider(new1),
             )
@@ -244,50 +267,25 @@ class CredentialsDialog(QDialog):
             QMessageBox.warning(self, "Wrong passphrase",
                                 "Current passphrase is incorrect.")
             return
-        QMessageBox.information(self, "Done", "Passphrase changed.")
-
-    def _create_passphrase(self, file_path) -> None:  # noqa: ANN001
-        """Create-passphrase flow: two masked prompts, mismatch re-prompts."""
-        for _ in range(_CREATE_MAX_MISMATCHES):
-            new1, ok = QInputDialog.getText(
-                self, "Create passphrase", "Passphrase:",
-                QLineEdit.EchoMode.Password, "",
-            )
-            if not ok:
-                return
-            if not new1:
-                continue
-            new2, ok = QInputDialog.getText(
-                self, "Create passphrase", "Confirm passphrase:",
-                QLineEdit.EchoMode.Password, "",
-            )
-            if not ok:
-                return
-            if new1 != new2:
-                QMessageBox.warning(self, "Mismatch",
-                                    "Passphrases do not match. Try again.")
-                continue
-            store = EncryptedFileStore(
-                file_path, StaticPassphraseProvider(new1), self._db,
-            )
-            try:
-                store.unlock(new1)
-            except WrongPassphrase:
-                QMessageBox.warning(
-                    self, "Creation failed",
-                    "Could not create credential file (unexpected).",
-                )
-                return
-            QMessageBox.information(
-                self, "Done",
-                "Credential file created. Use `Set` to add a credential ref.",
-            )
-            self._reload_refs()
+        except CredentialError as exc:
+            QMessageBox.warning(self, "Change failed", str(exc))
             return
-        QMessageBox.warning(
-            self, "Cancelled",
-            "Too many mismatch attempts. Passphrase not created.",
-        )
+        # rekey leaves the cache empty and the provider set to ``new``. On
+        # the live store that means the next read will derive from ``new``
+        # and succeed, but the cache is empty until then. Proving the new
+        # passphrase decrypts once, and caching the key, avoids a surprise
+        # prompt on the next read.
+        try:
+            self._store.unlock(new1)
+        except WrongPassphrase:
+            # Cannot happen if rekey succeeded; defensive.
+            QMessageBox.warning(
+                self, "Change failed",
+                "The file was rekeyed but could not be unlocked with the "
+                "new passphrase. Restart the GUI.",
+            )
+            return
+        QMessageBox.information(self, "Done", "Passphrase changed.")
 
     def _on_set_ref(self) -> None:
         ref = self._ref_input.text().strip()
@@ -297,15 +295,11 @@ class CredentialsDialog(QDialog):
             QMessageBox.warning(self, "Missing fields",
                                 "Ref, username and password are required.")
             return
-        store = self._store_for_use()
-        if store is None:
-            QMessageBox.warning(self, "Credentials unavailable",
-                                "the credential store is locked or unavailable")
-            return
-        try:
-            store.set(ref, username, password)
-        except CredentialStoreError as exc:
-            QMessageBox.warning(self, "Save failed", str(exc))
+
+        def _do() -> None:
+            self._store.set(ref, username, password)
+
+        if not self._with_unlock(_do):
             return
         self._pass_input.clear()
         self._reload_refs()
@@ -321,15 +315,11 @@ class CredentialsDialog(QDialog):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        store = self._store_for_use()
-        if store is None:
-            QMessageBox.warning(self, "Credentials unavailable",
-                                "the credential store is locked or unavailable")
-            return
-        try:
-            store.delete(ref)
-        except CredentialStoreError as exc:
-            QMessageBox.warning(self, "Delete failed", str(exc))
+
+        def _do() -> None:
+            self._store.delete(ref)
+
+        if not self._with_unlock(_do):
             return
         self._ref_input.clear()
         self._user_input.clear()

@@ -106,28 +106,45 @@ class _StubConnect:
     Exposes ``calls`` so tests can assert "no connection was attempted"
     without relying on ``unittest.mock`` wrapping a callable object (which
     does not expose ``call_count`` for ``_StubConnect.__call__``).
+
+    The optional ``barrier`` is used by the 3-concurrent-devices test so
+    the three worker threads actually overlap inside the stub. Without it
+    the stub returns instantly and the threads never share a window;
+    the "concurrency" test then proves nothing about the lock.
     """
-    def __init__(self, by_host: dict[str, str]) -> None:
+    def __init__(
+        self,
+        by_host: dict[str, str],
+        barrier=None,
+    ) -> None:
         self._by_host = by_host
         self.calls = 0
         self._instances: list = []
+        self._barrier = barrier
 
     def __call__(self, **kwargs):
         self.calls += 1
         host = kwargs.get("host", "")
         text = self._by_host.get(host, "")
-        inst = _StubConnection(text)
+        inst = _StubConnection(text, barrier=self._barrier)
         self._instances.append((kwargs, inst))
         return inst
 
-
 class _StubConnection:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, barrier=None) -> None:
         self._text = text
         self.enabled = False
         self.disconnected = False
+        self._barrier = barrier
 
     def send_command(self, command: str, **_: object) -> str:
+        # If a barrier was supplied, wait for the other worker threads to
+        # reach this point before returning. That forces the three
+        # concurrent devices to overlap inside the stub, which is what makes
+        # the commit race in test_run_all_three_concurrent_commits_no_git_race
+        # a real test rather than a coincidence of fast code.
+        if self._barrier is not None:
+            self._barrier.wait(timeout=5.0)
         return self._text
 
     def enable(self) -> None:

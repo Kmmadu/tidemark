@@ -1,14 +1,28 @@
 """Shared unlock-and-retry helpers for GUI actions that need an unlocked store.
 
-See previous versions for the full flow. This is the version with the
-``attr=`` kwarg on ``guarded()`` and the fail-loud getattr.
+Helpers:
 
-- ``RetryOnce`` — one retry per action.
+- ``RetryOnce`` — one retry per action. Either the caller creates one for
+  their own flow (page-level, for worker-driven signals) or ``run_with_unlock``
+  creates one for its own single synchronous retry. The two are independent
+  because they protect different call stacks.
+
 - ``guarded(page, worker, slot, attr="_worker")`` — bind worker; drop the
   call if ``worker is not getattr(page, attr)``. A wrong ``attr`` raises
-  ``AttributeError`` at call time; it does not silently drop signals. That
-  is deliberate: a typo in ``attr`` is a bug that should fail loudly.
-- ``run_with_unlock(...)`` — synchronous callers only.
+  ``AttributeError`` at call time; it does not silently drop signals.
+
+- ``create_passphrase(parent, store) -> bool`` — the shared create-new-file
+  flow: two masked prompts, mismatch re-prompts, empty rejected. On success
+  calls ``store.create(passphrase)`` and returns True. Used by
+  ``MainWindow.ensure_unlocked`` when the file is missing and by
+  ``CredentialsDialog._create_passphrase``. Both callers share the flow so
+  the "what does a valid new passphrase look like" answer is in one place.
+
+- ``run_with_unlock(action, unlocker, parent)`` — synchronous ``action()``
+  with a single retry after a successful unlock. Not for worker-driven
+  actions; those use ``RetryOnce`` + ``guarded`` in the worker's ``locked``
+  slot.
+
 - ``park_worker(worker, parked)`` — disposal; the disconnect is defence in
   depth, the guard is the correctness.
 """
@@ -20,11 +34,21 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from PySide6.QtCore import QObject
-from PySide6.QtWidgets import QMessageBox, QWidget
+from PySide6.QtWidgets import (
+    QInputDialog,
+    QLineEdit,
+    QMessageBox,
+    QWidget,
+)
 
 Unlocker = Callable[[QWidget | None], bool]
 
 T = TypeVar("T")
+
+# Bounded so a stuck create flow cannot loop forever. The dialog can always
+# be cancelled by the user; this is a safety net for a hypothetical
+# automated caller that ignores the cancel signal.
+_CREATE_MAX_MISMATCHES = 10
 
 
 class RetryOnce:
@@ -53,13 +77,7 @@ def guarded(
 
     The ``attr`` name is looked up with no default. If a page does not
     define the attribute, the first signal emission raises
-    ``AttributeError`` rather than silently doing nothing. This makes a
-    typo in ``attr`` a loud failure at test time, not a silent UI hang at
-    runtime.
-
-    Pages with more than one concurrent worker pass a different ``attr``:
-    ``"_backup_worker"``, ``"_test_worker"``, ``"_refresh_worker"``,
-    ``"_restore_worker"``.
+    ``AttributeError`` rather than silently doing nothing.
     """
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
         current = getattr(page, attr)  # raises AttributeError on a typo
@@ -68,6 +86,51 @@ def guarded(
         return slot(*args, **kwargs)
 
     return _wrapped
+
+
+def create_passphrase(parent: QWidget | None, store: Any) -> bool:
+    """Prompt twice for a new passphrase; on success write the file.
+
+    Mismatch re-prompts (up to ``_CREATE_MAX_MISMATCHES``), empty is
+    rejected at prompt time, and cancel returns False without writing
+    anything. ``store`` must have a ``create(passphrase)`` method; that is
+    ``EncryptedFileStore``.
+
+    Returns True only after ``store.create()`` returns without raising —
+    i.e. the file exists on disk and is readable by ``store``.
+    """
+    for _ in range(_CREATE_MAX_MISMATCHES):
+        new1, ok = QInputDialog.getText(
+            parent, "Create passphrase", "Passphrase:",
+            QLineEdit.EchoMode.Password, "",
+        )
+        if not ok:
+            return False
+        if not new1:
+            continue
+        new2, ok = QInputDialog.getText(
+            parent, "Create passphrase", "Confirm passphrase:",
+            QLineEdit.EchoMode.Password, "",
+        )
+        if not ok:
+            return False
+        if new1 != new2:
+            QMessageBox.warning(
+                parent, "Mismatch", "Passphrases do not match. Try again."
+            )
+            continue
+        try:
+            store.create(new1)
+        except ValueError as exc:
+            # File exists or empty: both are caller errors, not transient.
+            QMessageBox.warning(parent, "Create failed", str(exc))
+            return False
+        return True
+    QMessageBox.warning(
+        parent, "Cancelled",
+        "Too many mismatch attempts. No passphrase was created.",
+    )
+    return False
 
 
 def park_worker(worker: QObject | None, parked: list) -> None:
@@ -108,7 +171,16 @@ def run_with_unlock(
     parent: QWidget | None,
     locked_message: str = "the credential store is locked",
 ) -> bool:
-    """Synchronous ``action()`` with retry-once. Not for workers."""
+    """Synchronous ``action()`` with retry-once after a successful unlock.
+
+    The ``RetryOnce`` here guards ``run_with_unlock``'s own call to the
+    action: the first call is the attempt, the second is the retry after
+    the unlock. It is distinct from any caller-owned ``RetryOnce`` used
+    for worker signals — the caller's guard covers "one retry per user
+    action", this one covers "this helper retries exactly once".
+
+    Not for actions that start a ``BackupWorker``/``RestoreWorker``.
+    """
     guard = RetryOnce()
 
     if action():

@@ -16,20 +16,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tidemark.core.credentials import CredentialProvider
+from tidemark.core.credentials import CredentialError, CredentialProvider
 from tidemark.core.engine import BackupRunner
 from tidemark.gui.pages.dashboard import DashboardPage
 from tidemark.gui.pages.devices import DevicesPage
 from tidemark.gui.pages.history import HistoryPage
 from tidemark.gui.pages.settings import SettingsPage
+from tidemark.gui.unlock import create_passphrase
 from tidemark.gui.wizard.restore_wizard import RestoreWizard
-from tidemark.store.credentials import WrongPassphrase
+from tidemark.store.credentials import FILE_NAME, WrongPassphrase
 from tidemark.store.db import Database
 from tidemark.store.paths import Paths
 
-# Max wrong passphrases before the unlock dialog gives up. Distinct from the
-# dialog's own retry counter in CredentialsDialog (which handles a different
-# flow — changing the passphrase, not unlocking).
 _MAX_UNLOCK_ATTEMPTS = 3
 
 
@@ -54,12 +52,11 @@ class MainWindow(QMainWindow):
 
         self._db = db
         self._paths = paths
-        self._runner = runner                # persisting: Backup now/all
+        self._runner = runner
         self._tester = tester if tester is not None else runner
         self._provider = provider
         self._store = store
 
-        # Sidebar
         self._sidebar = QListWidget()
         self._sidebar.setObjectName("sidebar")
         self._sidebar.setFixedWidth(180)
@@ -67,10 +64,6 @@ class MainWindow(QMainWindow):
             QListWidgetItem(label, self._sidebar)
         self._sidebar.currentRowChanged.connect(self._on_navigate)
 
-        # Pages. Each page gets ``unlocker=self.ensure_unlocked`` so it can
-        # prompt for the passphrase and retry once when a worker emits
-        # ``locked``. The wizard and the credentials dialog receive the same
-        # callable from the page that constructs them.
         self._stack = QStackedWidget()
         self._dashboard = DashboardPage(db, runner, unlocker=self.ensure_unlocked)
         self._devices = DevicesPage(
@@ -96,7 +89,6 @@ class MainWindow(QMainWindow):
 
         self._menu()
 
-        # Tray
         self._tray = QSystemTrayIcon(self)
         self._tray.setToolTip(title)
         self._tray.setVisible(QSystemTrayIcon.isSystemTrayAvailable())
@@ -134,23 +126,34 @@ class MainWindow(QMainWindow):
     def ensure_unlocked(self, parent=None) -> bool:
         """Ensure the credential store is unlocked.
 
-        Returns ``True`` when there is no store to unlock (keyring backend
-        or env-var path), or when the user successfully enters the
-        passphrase within ``_MAX_UNLOCK_ATTEMPTS``.
+        Returns True when there is no store to unlock (keyring backend or
+        env-var path), when the user unlocks with the correct passphrase
+        within ``_MAX_UNLOCK_ATTEMPTS``, or when the user completes the
+        create-passphrase flow for a store whose file does not yet exist.
 
-        Returns ``False`` on cancel, or after the last wrong passphrase.
-
-        Called from the GUI thread. The dialog uses ``QLineEdit.EchoMode.Password``
-        so the passphrase is masked. The create-passphrase flow (when
-        ``credentials.enc`` does not exist yet) is not handled here — it is
-        the credentials dialog's job, because creating a new file is a
-        different user intent from unlocking an existing one.
+        Returns False on cancel, after the last wrong passphrase, or when
+        a ``CredentialError`` other than ``WrongPassphrase`` is raised
+        (corrupt file, invalid ref, etc.) — the message is shown and the
+        caller does not retry.
         """
         if self._store is None:
             return True
         unlock = getattr(self._store, "unlock", None)
         if unlock is None:
             return True
+
+        # File does not exist: the user is creating a passphrase, not
+        # unlocking an existing one. Route to the shared create flow.
+        file_path = self._paths.config_dir / FILE_NAME
+        if not file_path.exists():
+            create = getattr(self._store, "create", None)
+            if create is None:
+                QMessageBox.critical(
+                    parent or self, "Credentials unavailable",
+                    "The credential store does not support creation.",
+                )
+                return False
+            return create_passphrase(parent or self, self._store)
 
         for attempt in range(_MAX_UNLOCK_ATTEMPTS):
             passphrase, ok = QInputDialog.getText(
@@ -180,9 +183,16 @@ class MainWindow(QMainWindow):
                         parent or self,
                         "Wrong passphrase",
                         "Too many wrong attempts. The action has been "
-                        "cancelled; try again from the menu.",
+                        "cancelled; try again.",
                     )
                 continue
+            except CredentialError as exc:
+                QMessageBox.critical(
+                    parent or self,
+                    "Credentials unavailable",
+                    str(exc),
+                )
+                return False
         return False
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
