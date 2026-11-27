@@ -47,7 +47,7 @@ def _build_provider(paths, db):
 
        - For the **file** backend, ``store_or_none`` is the live
          ``EncryptedFileStore``. The store is opened with
-         ``NullPassphraseProvider`` so no ``getpass`` call happens on the
+         ``NullPassphraseProvider`` so no terminal prompt happens on the
          GUI thread; ``MainWindow.ensure_unlocked`` unlocks it with a masked
          dialog before the first backup or restore.
        - For the **keyring** backend, ``store_or_none`` is None: keyring is
