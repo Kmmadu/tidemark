@@ -11,6 +11,16 @@ M3.1-4h:
   ``locked`` to a handler that calls ``MainWindow.ensure_unlocked`` and
   retries the run exactly once. Emitting ``failed`` here would show one
   error per device; the whole run is aborted and retried as a unit instead.
+
+M3.1-4h-3c:
+- ``_safe_emit`` swallows ``RuntimeError`` from a signal whose underlying
+  ``QObject`` has been deleted. When the user kills the GUI (Ctrl-C, or
+  closing the window) while a pool thread is running, ``QApplication``
+  destruction deletes ``_Signals``; the pool thread's final emit raises
+  ``RuntimeError: Signal source has been deleted`` and prints a traceback.
+  There is no receiver left to act on it, so the only useful behaviour is
+  to stop the thread cleanly. This affects every emit in ``_go`` —
+  ``finished_one`` / ``finished_all``, ``failed`` and ``done``.
 """
 
 from __future__ import annotations
@@ -24,6 +34,23 @@ from tidemark.core.credentials import CredentialStoreLocked
 from tidemark.core.engine import BackupRunner
 from tidemark.core.models import BackupResult, Device
 from tidemark.core.progress import ProgressEvent
+
+
+def _safe_emit(sig: Signal, *args: object) -> bool:
+    """Emit ``sig`` unless its source object has been deleted.
+
+    Returns True if the emit succeeded, False if the source was gone.
+    The False case means the QApplication was torn down while this pool
+    thread was still running; there is nothing left to deliver to, so the
+    caller should stop.
+    """
+    try:
+        sig.emit(*args)
+        return True
+    except RuntimeError:
+        # "Signal source has been deleted". Expected on GUI teardown
+        # mid-run; not an error the user can act on.
+        return False
 
 
 class _Signals(QObject):
@@ -54,7 +81,6 @@ class BackupWorker(QObject):
         self._cancel = threading.Event()
         self._signals = _Signals()
 
-    # signals exposed for convenience
     @property
     def progress(self):  # noqa: ANN201
         return self._signals.progress
@@ -85,7 +111,7 @@ class BackupWorker(QObject):
     def run_one(self) -> None:
         device = self._device
         if device is None:
-            self._signals.failed.emit("no device")
+            _safe_emit(self._signals.failed, "no device")
             return
 
         def _go() -> None:
@@ -95,15 +121,16 @@ class BackupWorker(QObject):
                     on_progress=self._signals.progress.emit,
                     cancel_event=self._cancel,
                 )
-                self._signals.finished_one.emit(result)
+                if not _safe_emit(self._signals.finished_one, result):
+                    return
             except CredentialStoreLocked:
-                # The store is locked. Abort the action; the page shows the
-                # unlock dialog and retries once. No per-device failure.
-                self._signals.locked.emit()
+                if not _safe_emit(self._signals.locked):
+                    return
             except Exception as exc:  # noqa: BLE001
-                self._signals.failed.emit(str(exc))
+                if not _safe_emit(self._signals.failed, str(exc)):
+                    return
             finally:
-                self._signals.done.emit()
+                _safe_emit(self._signals.done)
 
         QThreadPool.globalInstance().start(_Runnable(_go))
 
@@ -114,14 +141,15 @@ class BackupWorker(QObject):
                     on_progress=self._signals.progress.emit,
                     cancel_event=self._cancel,
                 )
-                self._signals.finished_all.emit(results)
+                if not _safe_emit(self._signals.finished_all, results):
+                    return
             except CredentialStoreLocked:
-                # Same rationale as run_one. The runner aborts the whole run
-                # on a locked store, so a single ``locked`` emit is correct.
-                self._signals.locked.emit()
+                if not _safe_emit(self._signals.locked):
+                    return
             except Exception as exc:  # noqa: BLE001
-                self._signals.failed.emit(str(exc))
+                if not _safe_emit(self._signals.failed, str(exc)):
+                    return
             finally:
-                self._signals.done.emit()
+                _safe_emit(self._signals.done)
 
         QThreadPool.globalInstance().start(_Runnable(_go))

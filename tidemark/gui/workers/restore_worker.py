@@ -23,6 +23,10 @@ M3.1-4h: new ``locked`` signal for ``CredentialStoreLocked``. The wizard
 connects it to ``MainWindow.ensure_unlocked`` and retries the restore
 exactly once. Emitting ``failed`` here would show the restore as a plain
 error instead of prompting for the passphrase.
+
+M3.1-4h-3c: ``_safe_emit`` swallows ``RuntimeError: Signal source has been
+deleted`` from a GUI torn down mid-apply. Same rationale as
+``backup_worker.py``.
 """
 
 from __future__ import annotations
@@ -39,6 +43,15 @@ from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
 from tidemark.store.locks import DeviceLockedError
 from tidemark.store.restore_attempts import AttemptOutcome
+
+
+def _safe_emit(sig: Signal, *args: object) -> bool:
+    """Emit ``sig`` unless its source object has been deleted."""
+    try:
+        sig.emit(*args)
+        return True
+    except RuntimeError:
+        return False
 
 
 class _Signals(QObject):
@@ -123,22 +136,21 @@ class RestoreWorker(QObject):
                     acknowledge_unverified_ids=self._acknowledge_unverified_ids,
                     on_progress=self._signals.progress.emit,
                 )
-                self._signals.finished.emit(outcome)
+                if not _safe_emit(self._signals.finished, outcome):
+                    return
             except CredentialStoreLocked:
-                # The store is locked. Abort; the wizard prompts and retries
-                # once. No failed/1-message-per-device here.
-                self._signals.locked.emit()
+                if not _safe_emit(self._signals.locked):
+                    return
             except DeviceLockedError as exc:
-                # Device busy: the lock was never taken, so no attempt row
-                # was written and no SSH happened. This is not a
-                # RestoreError; catch it before the generic handler so the
-                # message is honest ("busy" vs "unexpected error").
-                self._signals.failed.emit(f"device busy: {exc}")
+                if not _safe_emit(self._signals.failed, f"device busy: {exc}"):
+                    return
             except RestoreError as exc:
-                self._signals.failed.emit(str(exc))
+                if not _safe_emit(self._signals.failed, str(exc)):
+                    return
             except Exception as exc:  # noqa: BLE001
-                self._signals.failed.emit(f"unexpected error: {exc}")
+                if not _safe_emit(self._signals.failed, f"unexpected error: {exc}"):
+                    return
             finally:
-                self._signals.done.emit()
+                _safe_emit(self._signals.done)
 
         QThreadPool.globalInstance().start(_Runnable(_go))
