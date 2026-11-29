@@ -21,8 +21,23 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -e '.[dev]'
+          pip install -e '.[dev,gui]'
       - name: Lint
         run: ruff check tidemark tests
       - name: Test
-        run: pytest -q
+        env:
+          # PySide6 needs a Qt platform; offscreen runs the widgets without
+          # an X server. Without this, every GUI test either skips
+          # (importorskip) or fails with "could not connect to display".
+          QT_QPA_PLATFORM: offscreen
+        run: pytest -q -rs
+      - name: GUI tests actually ran
+        # PySide6 missing, or an import error in a GUI conftest, makes every
+        # GUI test silently skip via ``pytest.importorskip("PySide6")``.
+        # The suite stays green and nothing in the GUI is protected. This
+        # step fails the job if the GUI test directory produced zero
+        # collected tests, which is the only symptom of that failure mode
+        # that is not already visible in the exit code.
+        run: |
+          python -m pytest tests/gui/ --collect-only -q | tail -1 | grep -qv "0 tests collected"
+          echo "GUI tests collected."
