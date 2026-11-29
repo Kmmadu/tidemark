@@ -362,11 +362,13 @@ def test_run_all_three_concurrent_commits_no_git_race(tmp_path: Path) -> None:
         max_workers=3,
     )
 
+    import threading
+    barrier = threading.Barrier(3, timeout=5.0)
     stub = _StubConnect({
         "10.0.0.1": _config("r1"),
         "10.0.0.2": _config("r2"),
         "10.0.0.3": _config("r3"),
-    })
+    }, barrier=barrier)
     with patch.object(driver_mod, "ConnectHandler", stub):
         results = runner.run_all()
 
@@ -423,3 +425,48 @@ def test_normalised_text_present_for_refresh_parity(tmp_path: Path) -> None:
     assert success.normalised_text, "SUCCESS must carry normalised_text"
     assert unchanged.normalised_text, "UNCHANGED must carry normalised_text"
     assert success.normalised_text == unchanged.normalised_text
+
+
+# ── 4e-fix2: credential ref names never enter runs.error ──────────────────
+
+def test_failed_run_error_does_not_carry_ref_name(tmp_path: Path) -> None:
+    """A ``CredentialNotFound`` error does not carry the raw ref name.
+
+    The frozen rule is "secrets never appear in error messages, alerts, or
+    logs". ``runs.error`` is displayed by the History page and may be
+    carried into alerts. A ref can be secret-shaped; the message must not
+    name it. The device name (hostname) is not a secret and is included for
+    context.
+
+    This is a source-level fix, not a redact-at-storage fix: ``redact`` does
+    not catch bare ref names because a hostname would look like a ref. The
+    fix is to not put the ref in the message.
+    """
+    db, paths, repo, devices = _setup(tmp_path, ["r1"])
+    dev = devices[0]
+    dev.credential_ref = "hunter2-shaped-ref-name"
+    DeviceRepo(db).update(dev)
+
+    # An empty store: every lookup raises CredentialNotFound.
+    store = EncryptedFileStore(
+        tmp_path / "creds.enc", StaticPassphraseProvider("pass"), db,
+    )
+    provider = StoreCredentialProvider(store)
+    runner = PersistingBackupRunner(
+        db, repo, ProfileRegistry(), provider, paths.state_dir,
+        lambda: [dev],
+    )
+
+    result = runner.run_one(dev)
+    assert result.status is RunStatus.FAILED
+
+    runs = RunRepo(db).list_for_device(dev.id, limit=10)
+    assert len(runs) == 1
+    stored_error = runs[0].error or ""
+    # The ref name is absent from both the result and the stored row.
+    assert "hunter2-shaped-ref-name" not in stored_error
+    assert "hunter2-shaped-ref-name" not in (result.error or "")
+    # The message is the new one, without the ref.
+    assert "references a credential that is not in the credential store" in stored_error
+    # The device name is still there, for operator context.
+    assert "r1" in stored_error

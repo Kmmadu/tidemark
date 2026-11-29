@@ -56,7 +56,10 @@ def test_run_many_isolates_credential_not_found() -> None:
     by_name = {r.device.name: r for r in results}
     assert by_name["core"].status is RunStatus.SUCCESS
     assert by_name["edge"].status is RunStatus.FAILED
-    assert "r2" in (by_name["edge"].error or "")
+    # The ref name is not in the message (4e-fix2); the credential is
+    # identified by being missing, not by being named.
+    assert "credential" in (by_name["edge"].error or "")
+    assert "not in the credential store" in (by_name["edge"].error or "")
 
 
 def test_run_many_no_crash_when_every_ref_missing() -> None:
@@ -94,4 +97,6 @@ def test_direct_backup_runner_missing_ref_is_failed() -> None:
 
     result = runner.run_one(devices[0])
     assert result.status is RunStatus.FAILED
-    assert "missing" in (result.error or "")
+    # The ref name is not in the message (4e-fix2).
+    assert "credential" in (result.error or "")
+    assert "not in the credential store" in (result.error or "")

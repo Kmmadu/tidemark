@@ -50,9 +50,16 @@ def test_default_ref_uses_default() -> None:
 
 def test_missing_explicit_ref_raises_not_default() -> None:
     """If a device names an explicit ref that's missing, do NOT fall back
-    to the default. Wrong credentials can lock TACACS/RADIUS accounts."""
+    to the default. Wrong credentials can lock TACACS/RADIUS accounts.
+
+    The error must NOT name the ref: a ref can be secret-shaped, and the
+    message is stored in ``runs.error`` and displayed by the History page.
+    """
     provider = _DictProvider({"default": Credentials("ud", "pd")})
-    with pytest.raises(CredentialNotFound, match="references credential 'r1'"):
+    with pytest.raises(
+        CredentialNotFound,
+        match="references a credential that is not in the credential store",
+    ):
         resolve_credentials(_device("r1"), provider)
 
 
@@ -60,6 +67,14 @@ def test_missing_default_ref_raises() -> None:
     provider = _DictProvider({})
     with pytest.raises(CredentialNotFound, match="no default credential"):
         resolve_credentials(_device(None), provider)
+
+
+def test_missing_explicit_ref_error_does_not_name_ref() -> None:
+    """The ref name is not in the message. That is the 4e-fix2 invariant."""
+    provider = _DictProvider({})
+    with pytest.raises(CredentialNotFound) as exc_info:
+        resolve_credentials(_device("hunter2-shaped-ref"), provider)
+    assert "hunter2-shaped-ref" not in str(exc_info.value)
 
 
 def test_static_provider_returns_same_credentials_for_any_ref() -> None:

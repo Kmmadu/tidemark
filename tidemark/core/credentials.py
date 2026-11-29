@@ -161,10 +161,15 @@ def resolve_credentials(device: Device, provider: CredentialProvider) -> Credent
 
     found = provider.get(ref)
     if found is None:
+        # The ref name is NOT included: a ref can be secret-shaped, and
+        # this message is stored in ``runs.error`` and displayed by the
+        # History page. The device name (hostname) is not a secret and is
+        # included for context. The operator knows which ref the device
+        # uses; the ref name does not need to be repeated in the error.
         raise CredentialNotFound(
-            f"device {device.name!r} references credential {ref!r} "
-            f"which is not in the credential store; set it with "
-            f"`tidemark credentials set {ref}`"
+            f"device {device.name!r} references a credential that is not "
+            f"in the credential store; set it with "
+            f"`tidemark credentials set <ref>`"
         )
     return found
 

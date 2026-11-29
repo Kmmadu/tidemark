@@ -140,7 +140,10 @@ def test_resolve_credentials_through_adapter_returns_credentials(
     assert resolved.username == "alice"
     assert resolved.password == "s3cret"
 
-    with pytest.raises(CredentialNotFound, match="references credential 'r1'"):
+    with pytest.raises(
+        CredentialNotFound,
+        match="references a credential that is not in the credential store",
+    ):
         resolve_credentials(_device("r1"), StoreCredentialProvider(store))
     db.close()
 
