@@ -126,15 +126,17 @@ class MainWindow(QMainWindow):
     def ensure_unlocked(self, parent=None) -> bool:
         """Ensure the credential store is unlocked.
 
-        Returns True when there is no store to unlock (keyring backend or
-        env-var path), when the user unlocks with the correct passphrase
-        within ``_MAX_UNLOCK_ATTEMPTS``, or when the user completes the
+        Returns True when there is no store to unlock (keyring or env-var
+        path), when the user unlocks with the correct passphrase within
+        ``_MAX_UNLOCK_ATTEMPTS``, or when the user completes the
         create-passphrase flow for a store whose file does not yet exist.
 
-        Returns False on cancel, after the last wrong passphrase, or when
-        a ``CredentialError`` other than ``WrongPassphrase`` is raised
-        (corrupt file, invalid ref, etc.) — the message is shown and the
-        caller does not retry.
+        The store's own ``path`` attribute is used when present. The earlier
+        version guessed ``paths.config_dir / FILE_NAME``, which is wrong for
+        any store whose path differs (tests, future backends): an existing
+        file would look missing, ``create()`` would raise "already exists",
+        and the store would never unlock. The fallback path is kept only for
+        tests that pass a fake store without a ``path``.
         """
         if self._store is None:
             return True
@@ -142,10 +144,14 @@ class MainWindow(QMainWindow):
         if unlock is None:
             return True
 
-        # File does not exist: the user is creating a passphrase, not
-        # unlocking an existing one. Route to the shared create flow.
-        file_path = self._paths.config_dir / FILE_NAME
-        if not file_path.exists():
+        # The store knows its own path. Use it. Fall back to the
+        # conventional path only when the store does not expose one (a
+        # test double, not the real EncryptedFileStore).
+        store_path = getattr(self._store, "path", None)
+        if store_path is None:
+            store_path = self._paths.config_dir / FILE_NAME
+
+        if not store_path.exists():
             create = getattr(self._store, "create", None)
             if create is None:
                 QMessageBox.critical(

@@ -5,7 +5,9 @@ Helpers:
 - ``RetryOnce`` — one retry per action. Either the caller creates one for
   their own flow (page-level, for worker-driven signals) or ``run_with_unlock``
   creates one for its own single synchronous retry. The two are independent
-  because they protect different call stacks.
+  because they protect different call stacks. The ``RetryOnce`` inside
+  ``run_with_unlock`` guards the helper's own call to the action; it is not
+  dead, though in practice it takes once and the action returns.
 
 - ``guarded(page, worker, slot, attr="_worker")`` — bind worker; drop the
   call if ``worker is not getattr(page, attr)``. A wrong ``attr`` raises
@@ -13,10 +15,7 @@ Helpers:
 
 - ``create_passphrase(parent, store) -> bool`` — the shared create-new-file
   flow: two masked prompts, mismatch re-prompts, empty rejected. On success
-  calls ``store.create(passphrase)`` and returns True. Used by
-  ``MainWindow.ensure_unlocked`` when the file is missing and by
-  ``CredentialsDialog._create_passphrase``. Both callers share the flow so
-  the "what does a valid new passphrase look like" answer is in one place.
+  calls ``store.create(passphrase)`` and returns True.
 
 - ``run_with_unlock(action, unlocker, parent)`` — synchronous ``action()``
   with a single retry after a successful unlock. Not for worker-driven
@@ -25,6 +24,13 @@ Helpers:
 
 - ``park_worker(worker, parked)`` — disposal; the disconnect is defence in
   depth, the guard is the correctness.
+
+M3.1-4h-4:
+- ``create_passphrase`` also catches ``CredentialError`` and ``OSError``
+  from ``store.create``. A disk-full or permission error, or a
+  ``CredentialStoreUnavailable`` from a corrupt file, would otherwise
+  escape a Qt slot; the exception is raised on the GUI thread from a
+  button click, and the user sees nothing but a traceback in the terminal.
 """
 
 from __future__ import annotations
@@ -41,13 +47,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tidemark.core.credentials import CredentialError
+
 Unlocker = Callable[[QWidget | None], bool]
 
 T = TypeVar("T")
 
-# Bounded so a stuck create flow cannot loop forever. The dialog can always
-# be cancelled by the user; this is a safety net for a hypothetical
-# automated caller that ignores the cancel signal.
 _CREATE_MAX_MISMATCHES = 10
 
 
@@ -74,10 +79,6 @@ def guarded(
 ) -> Callable[..., Any]:
     """Bind ``worker`` to ``slot``; drop the call if ``worker`` is not the
     page's current worker under attribute name ``attr``.
-
-    The ``attr`` name is looked up with no default. If a page does not
-    define the attribute, the first signal emission raises
-    ``AttributeError`` rather than silently doing nothing.
     """
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
         current = getattr(page, attr)  # raises AttributeError on a typo
@@ -122,8 +123,18 @@ def create_passphrase(parent: QWidget | None, store: Any) -> bool:
         try:
             store.create(new1)
         except ValueError as exc:
-            # File exists or empty: both are caller errors, not transient.
+            # "already exists" or "empty passphrase": caller errors.
             QMessageBox.warning(parent, "Create failed", str(exc))
+            return False
+        except CredentialError as exc:
+            # Store-layer failure (unavailable, corrupt file).
+            QMessageBox.warning(parent, "Create failed", str(exc))
+            return False
+        except OSError as exc:
+            # Disk full, permission, filesystem error.
+            QMessageBox.warning(
+                parent, "Create failed", f"cannot write file: {exc}"
+            )
             return False
         return True
     QMessageBox.warning(
@@ -176,10 +187,7 @@ def run_with_unlock(
     The ``RetryOnce`` here guards ``run_with_unlock``'s own call to the
     action: the first call is the attempt, the second is the retry after
     the unlock. It is distinct from any caller-owned ``RetryOnce`` used
-    for worker signals — the caller's guard covers "one retry per user
-    action", this one covers "this helper retries exactly once".
-
-    Not for actions that start a ``BackupWorker``/``RestoreWorker``.
+    for worker signals.
     """
     guard = RetryOnce()
 

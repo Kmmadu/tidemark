@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
@@ -110,13 +111,7 @@ def test_env_override_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 # ── 4h: EncryptedFileStore.unlock() ────────────────────────────────────────
 
 def test_unlock_rejects_empty_passphrase(tmp_path: Path) -> None:
-    """``unlock()`` refuses empty, whether the file exists or not.
-
-    Empty is not a wrong passphrase; it is a call-site bug. Both the
-    existing-file path and the brand-new-file path must refuse it, so a
-    caller that bypasses the GUI dialog cannot create an unrecoverable
-    ``credentials.enc`` encrypted with an empty passphrase.
-    """
+    """``unlock()`` refuses empty, whether the file exists or not."""
     db = Database(tmp_path / "t.db")
     migrate(db)
 
@@ -133,21 +128,20 @@ def test_unlock_rejects_empty_passphrase(tmp_path: Path) -> None:
     assert store._derived_key is None  # noqa: SLF001
     assert store._cached_salt is None  # noqa: SLF001
 
-    fresh_path = tmp_path / "new.enc"
-    fresh = EncryptedFileStore(fresh_path, NullPassphraseProvider(), db)
+    # 4h-4: on a missing file, unlock() now raises FileNotFoundError.
+    # The empty-passphrase check fires first, so the empty case is still
+    # ValueError even on a missing file.
+    fresh = EncryptedFileStore(
+        tmp_path / "new.enc", NullPassphraseProvider(), db,
+    )
     with pytest.raises(ValueError, match="passphrase must be non-empty"):
         fresh.unlock("")
-    assert not fresh_path.exists()
+    assert not (tmp_path / "new.enc").exists()
     db.close()
 
 
 def test_unlock_then_get_roundtrip(tmp_path: Path) -> None:
-    """After ``unlock()`` a null-provider store can read: the cached key is
-    what makes the store usable from any thread without re-prompting.
-
-    This is the behaviour the GUI depends on: unlock once on the GUI thread,
-    then worker threads read without a passphrase provider.
-    """
+    """After ``unlock()`` a null-provider store can read."""
     db = Database(tmp_path / "t.db")
     migrate(db)
 
@@ -176,13 +170,6 @@ def test_unlock_then_get_roundtrip(tmp_path: Path) -> None:
 def test_create_writes_file_and_unlocks(tmp_path: Path) -> None:
     """``create()`` writes an empty credentials file atomically and leaves
     the store unlocked under the new passphrase.
-
-    Before ``create()`` the path does not exist and the store cannot read.
-    After ``create()`` the path exists, is 0600, and ``set``/``get`` work
-    without a passphrase provider (the key is cached). A second ``create()``
-    on the same path raises ``ValueError``; the operation is not idempotent,
-    because overwriting a credentials file with a fresh salt would destroy
-    every stored ref.
     """
     db = Database(tmp_path / "t.db")
     migrate(db)
@@ -196,26 +183,20 @@ def test_create_writes_file_and_unlocks(tmp_path: Path) -> None:
     assert path.exists()
     assert oct(path.stat().st_mode & 0o777) == "0o600"
 
-    # The file is an empty payload: zero credentials, no secret written.
     store.set("default", "u", "p")
     assert store.get("default") == ("u", "p")
 
-    # A second store opened with the passphrase can read what the first
-    # wrote. That is the actual guarantee: the key material is in the file,
-    # not only in the first store's cache.
     second = EncryptedFileStore(
         path, StaticPassphraseProvider("correct"), db,
     )
     assert second.get("default") == ("u", "p")
 
-    # A wrong passphrase cannot read it.
     third = EncryptedFileStore(
         path, StaticPassphraseProvider("wrong"), db,
     )
     with pytest.raises(WrongPassphrase):
         third.get("default")
 
-    # create() is not idempotent.
     with pytest.raises(ValueError, match="already exists"):
         store.create("another")
     db.close()
@@ -235,17 +216,7 @@ def test_create_rejects_empty_passphrase(tmp_path: Path) -> None:
 
 
 def test_static_provider_empty_passphrase_rejected(tmp_path: Path) -> None:
-    """An empty passphrase is rejected at key derivation for ANY provider.
-
-    Claude's 4h-2 point 5: the guard cannot live only in ``unlock()``.
-    ``StaticPassphraseProvider("")`` through ``set`` or ``get`` must not
-    silently derive a key from the empty string and write or read a
-    ``credentials.enc`` under it.
-
-    This test uses ``set`` on a fresh path, so it exercises the
-    ``_derive_key`` path via ``_write_payload`` -> ``_derive_key``. The
-    ValueError comes from the derivation guard, not from ``unlock()``.
-    """
+    """An empty passphrase is rejected at key derivation for ANY provider."""
     db = Database(tmp_path / "t.db")
     migrate(db)
     path = tmp_path / "creds.enc"
@@ -254,4 +225,96 @@ def test_static_provider_empty_passphrase_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="passphrase must be non-empty"):
         store.set("default", "u", "p")
     assert not path.exists()
+    db.close()
+
+
+# ── 4h-4: create() race and unlock() on missing file ─────────────────────
+
+def test_create_race_only_one_wins(tmp_path: Path) -> None:
+    """Two threads calling ``create()`` simultaneously: exactly one wins,
+    one raises ``ValueError("already exists")``.
+
+    Without the in-lock re-check, both threads passed the pre-lock
+    ``exists()`` check (file does not exist yet) and both proceeded. The
+    second's ``os.replace`` overwrote the first's file, with a different
+    salt and key. The race is real and this is the only test that catches
+    it. Two threads with a barrier are the smallest test that exercises the
+    window; three would catch the same bug and be no more informative.
+    """
+    db = Database(tmp_path / "t.db")
+    migrate(db)
+    path = tmp_path / "creds.enc"
+
+    store_a = EncryptedFileStore(path, NullPassphraseProvider(), db)
+    store_b = EncryptedFileStore(path, NullPassphraseProvider(), db)
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    results: list = []
+
+    def _attempt(store: EncryptedFileStore, passphrase: str) -> None:
+        barrier.wait()
+        try:
+            store.create(passphrase)
+            results.append(("ok", passphrase))
+        except ValueError as exc:
+            results.append(("err", str(exc)))
+
+    threads = [
+        threading.Thread(target=_attempt, args=(store_a, "pass-a")),
+        threading.Thread(target=_attempt, args=(store_b, "pass-b")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert len(results) == 2, f"expected 2 results, got {results}"
+    kinds = sorted(r[0] for r in results)
+    assert kinds == ["err", "ok"], f"expected one ok and one err, got {results}"
+    err_msg = next(r[1] for r in results if r[0] == "err")
+    assert "already exists" in err_msg
+
+    # The winning passphrase is the one that can unlock the file. The file
+    # is an empty store, so get("default") is CredentialNotFound for both
+    # candidates; the proof that a passphrase is the winner is that
+    # unlock() succeeds against the on-disk header. unlock() proves the key
+    # by decrypting the payload, and the payload is the empty credentials
+    # dict. Which thread won is nondeterministic, so try both.
+    winners = []
+    for p in ("pass-a", "pass-b"):
+        candidate = EncryptedFileStore(
+            path, StaticPassphraseProvider(p), db,
+        )
+        try:
+            candidate.unlock(p)
+        except WrongPassphrase:
+            continue
+        winners.append(p)
+
+    assert len(winners) == 1, (
+        f"expected exactly one winning passphrase, got {winners}"
+    )
+    db.close()
+
+
+def test_unlock_on_missing_file_raises(tmp_path: Path) -> None:
+    """``unlock()`` on a missing file raises ``FileNotFoundError``.
+
+    The earlier behaviour was to accept any passphrase, derive a key against
+    a fresh salt, and cache it. The first ``set`` then wrote a file that
+    only that (unverified) passphrase could open. The GUI never reached
+    this path because ``ensure_unlocked`` routed to ``create()``, but any
+    other caller could create a file with a typo'd passphrase they never
+    saw verified.
+    """
+    db = Database(tmp_path / "t.db")
+    migrate(db)
+    path = tmp_path / "does-not-exist.enc"
+    store = EncryptedFileStore(path, NullPassphraseProvider(), db)
+
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        store.unlock("anything")
+    assert not path.exists()
+    assert store._derived_key is None  # noqa: SLF001
+    assert store._cached_salt is None  # noqa: SLF001
     db.close()
