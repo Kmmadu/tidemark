@@ -12,6 +12,13 @@ The list of built-in profiles is read from the shipped ``tidemark/profiles``
 directory via ``ProfileRegistry``, not hard-coded here. Adding a profile
 YAML without adding it to ``REDACTION_COVERED_PROFILES`` and to the corpus
 will fail this test on the next run.
+
+Two of the three tests pass ``retries=0, backoff_seconds=0.0`` to
+``run_backup``. Their purpose is the redaction guard, not the fetch. Without
+it, every profile whose stub output is shorter than ``min_length`` retries
+three times with ``sleep(1)`` and ``sleep(2)`` — about 54 seconds for the
+full profile set, and the tests were the slowest in the suite. ``retries=0``
+exercises the guard identically; the extra attempts add no information.
 """
 
 from __future__ import annotations
@@ -103,6 +110,8 @@ def test_covered_profiles_do_not_fail_on_redaction_grounds() -> None:
             result = run_backup(
                 _device(profile_id), profile, Credentials("u", "p"),
                 redactor=redact_text,
+                retries=0,
+                backoff_seconds=0.0,
             )
 
         assert "no redaction rules" not in (result.error or ""), profile_id
@@ -120,6 +129,8 @@ def test_raw_mode_is_not_blocked_on_any_profile() -> None:
             result = run_backup(
                 _device(profile_id), profile, Credentials("u", "p"),
                 redactor=None,
+                retries=0,
+                backoff_seconds=0.0,
             )
 
         assert "no redaction rules" not in (result.error or ""), profile_id

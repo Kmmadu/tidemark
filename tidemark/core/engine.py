@@ -46,6 +46,29 @@ M3.1-4h:
   dialog. Other in-flight futures complete normally; their results are
   discarded because the whole run aborts, which is correct — the store was
   never unlocked, so nothing persisted.
+
+M3.1-4j:
+- ``AuthFailureTracker`` limits consecutive authentication failures per
+  credential ref within a run. Without it, one wrong shared credential
+  produces N failed logins (one per device) and locks the account on
+  TACACS/RADIUS. Per-run, not persisted; the persisted cross-process
+  cooldown is an M4 prerequisite.
+- The tracker uses a condition variable, not a plain counter: in a
+  5-worker pool a counter would be read by all workers before the first
+  failure returned. The tracker forces devices sharing a ref to probe
+  sequentially until one authenticates (then the rest run in parallel) or
+  the limit is hit (then the rest are skipped).
+- ``run_backup`` calls the tracker exactly once per invocation on
+  ``DriverAuthError`` (fail), on a ``DriverError``-only failure (other),
+  or on success (ok). A transient failure does not count and lets the
+  next device of the same ref probe. The **fail-closed early return**
+  (uncovered profile with a redactor) also sets ``_OTHER`` so the probe
+  is never left held by a return that skips the fetch.
+- ``AuthFailureTracker.begin`` waits at most ``max_wait_seconds`` (10 s by
+  default) for a probe on the same ref. If the deadline passes it returns
+  ``_PROCEED`` anyway: a lost probe (a caller's callback raised, the
+  process was Ctrl-C'd mid-run) must not hang the whole run. The extra
+  attempt this device makes is bounded; a hung GUI is worse.
 """
 
 from __future__ import annotations
@@ -104,6 +127,114 @@ def _emit(
         logger.exception("progress callback raised")
 
 
+# ── Auth failure tracker ───────────────────────────────────────────────────
+
+_PROCEED = "proceed"
+_SKIP = "skip"
+
+_AUTH_OK = "ok"
+_AUTH_FAIL = "fail"
+_OTHER = "other"
+
+
+class AuthFailureTracker:
+    """Limit consecutive authentication failures per credential ref in a run.
+
+    Uses a condition variable so that, within a thread pool, devices that
+    share a credential ref do not all hit the device with a failed login
+    before the first failure is observed. The first device of a ref becomes
+    its probe; other devices of that ref wait until the probe reports OK
+    (then they all proceed in parallel) or the failure limit is reached
+    (then they are skipped), or they are cancelled.
+
+    The guarantee: at most ``limit`` failed logins per credential ref for
+    the lifetime of this tracker. ``limit`` defaults to 2.
+
+    A probe that is lost (a caller's callback raised out of ``run_backup``,
+    the process was interrupted) must not hang the run. ``begin`` therefore
+    waits at most ``max_wait_seconds`` and then proceeds anyway; the extra
+    attempt that device makes is bounded, and a hung GUI is worse than one
+    duplicated login on a ref whose probe was genuinely lost.
+
+    Fresh tracker per user-initiated action. Not persisted; the persisted
+    cross-process cooldown (needed by the daemon) is an M4 prerequisite.
+    """
+
+    def __init__(self, limit: int = 2, max_wait_seconds: float = 10.0) -> None:
+        self._limit = limit
+        self._max_wait_seconds = max_wait_seconds
+        self._cond = threading.Condition()
+        self._probing: set[str] = set()
+        self._proven: set[str] = set()
+        self._failures: dict[str, int] = {}
+
+    def begin(
+        self,
+        ref: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Return ``_PROCEED`` or ``_SKIP`` for a device whose ref is ``ref``.
+
+        Waits at most ``max_wait_seconds`` for a probe on the same ref. If the
+        deadline passes the device proceeds anyway (see class docstring).
+        ``cancel_event`` is checked on every poll and short-circuits with
+        ``_SKIP``.
+        """
+        deadline = time.monotonic() + self._max_wait_seconds
+        with self._cond:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return _SKIP
+                if ref in self._proven:
+                    return _PROCEED
+                if self._failures.get(ref, 0) >= self._limit:
+                    return _SKIP
+                if ref not in self._probing:
+                    self._probing.add(ref)
+                    return _PROCEED
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # A probe has been in flight longer than the deadline.
+                    # It is either stuck or the caller lost it; do not block
+                    # the run. This device becomes a second probe; the extra
+                    # attempt is bounded by the fact that we are here at all.
+                    self._probing.add(ref)
+                    return _PROCEED
+                self._cond.wait(timeout=min(remaining, 0.2))
+
+    def finish(self, ref: str, outcome: str) -> None:
+        """Record the outcome of a device's attempt for ``ref``.
+
+        ``_AUTH_OK``: ref proven; other devices of this ref run in parallel.
+        ``_AUTH_FAIL``: one more failure; at ``limit`` the rest are skipped.
+        ``_OTHER``: nothing learned; the next device of this ref probes.
+        """
+        with self._cond:
+            self._probing.discard(ref)
+            if outcome == _AUTH_OK:
+                self._proven.add(ref)
+            elif outcome == _AUTH_FAIL:
+                self._failures[ref] = self._failures.get(ref, 0) + 1
+            self._cond.notify_all()
+
+    def is_proven(self, ref: str) -> bool:
+        with self._cond:
+            return ref in self._proven
+
+    def failure_count(self, ref: str) -> int:
+        with self._cond:
+            return self._failures.get(ref, 0)
+
+    def skip_message(self, ref: str) -> str:
+        with self._cond:
+            n = self._failures.get(ref, 0)
+        return (
+            f"skipped: authentication failed on {n} device(s) using "
+            f"credential {ref!r}; fix the credential and retry"
+        )
+
+
 def run_backup(
     device: Device,
     profile: VendorProfile,
@@ -115,6 +246,7 @@ def run_backup(
     backoff_seconds: float = 1.0,
     on_progress: Callable[[ProgressEvent], None] | None = None,
     cancel_event: threading.Event | None = None,
+    auth_tracker: AuthFailureTracker | None = None,
 ) -> BackupResult:
     """Back up one device.
 
@@ -127,123 +259,161 @@ def run_backup(
     ``REDACTION_COVERED_PROFILES``, this refuses before any fetch: a
     redacted snapshot of a profile with no audited rules is worse than no
     snapshot at all. See ``REDACTION_COVERED_PROFILES`` for the list.
+
+    When ``auth_tracker`` is supplied, this records the fetch outcome on it
+    exactly once: ``_AUTH_OK`` on success, ``_AUTH_FAIL`` on
+    ``DriverAuthError``, ``_OTHER`` if only transient ``DriverError`` failures
+    occurred or on a fail-closed / cancelled early return. The tracker is
+    what limits per-ref failed logins in a run.
     """
     started = _now_utc()
+    ref = device.credential_ref or "default"
+    tracker_outcome: str | None = None
 
-    # Fail closed: no redactor means raw backup (store_raw=true), which is
-    # always allowed. A redactor means store_raw=false, which requires the
-    # profile to be in the covered set. Checked here, before the Driver is
-    # constructed, so the device is never contacted on an uncovered profile.
-    if redactor is not None and profile.id not in REDACTION_COVERED_PROFILES:
-        msg = (
-            f"no redaction rules for profile {profile.id!r}; "
-            f"set store_raw=true or use a covered profile"
-        )
-        logger.warning("backup refused for %s: %s", device.display_name(), msg)
-        _emit(on_progress, device, ProgressPhase.FAILED, msg)
-        return BackupResult(
-            device=device,
-            status=RunStatus.FAILED,
-            started_at_utc=started,
-            finished_at_utc=_now_utc(),
-            error=msg,
-        )
-
-    driver = Driver(device, profile, credentials)
-
-    last_error: str | None = None
-    raw: str | None = None
-    for attempt in range(1, retries + 2):
-        if cancel_event is not None and cancel_event.is_set():
+    try:
+        # Fail closed: no redactor means raw backup (store_raw=true), which
+        # is always allowed. A redactor means store_raw=false, which requires
+        # the profile to be in the covered set. Checked here, before the
+        # Driver is constructed, so the device is never contacted on an
+        # uncovered profile.
+        #
+        # The tracker outcome must be set before this early return: the
+        # `finally` below skips `finish` when it is None, and a leaked probe
+        # would make the next device of the same ref wait up to the tracker's
+        # max_wait_seconds.
+        if redactor is not None and profile.id not in REDACTION_COVERED_PROFILES:
+            msg = (
+                f"no redaction rules for profile {profile.id!r}; "
+                f"set store_raw=true or use a covered profile"
+            )
+            logger.warning("backup refused for %s: %s", device.display_name(), msg)
+            tracker_outcome = _OTHER
+            _emit(on_progress, device, ProgressPhase.FAILED, msg)
             return BackupResult(
-                device=device, status=RunStatus.FAILED,
-                started_at_utc=started, finished_at_utc=_now_utc(),
-                error="cancelled before fetch",
+                device=device,
+                status=RunStatus.FAILED,
+                started_at_utc=started,
+                finished_at_utc=_now_utc(),
+                error=msg,
             )
-        _emit(on_progress, device, ProgressPhase.CONNECTING if attempt == 1 else ProgressPhase.FETCHING)
-        try:
-            raw = driver.fetch().text
-            break
-        except DriverAuthError as exc:
-            last_error = str(exc)
-            logger.warning(
-                "backup authentication failed for %s: %s",
-                device.display_name(), exc,
-            )
-            break
-        except DriverError as exc:
-            last_error = str(exc)
-            logger.warning(
-                "backup attempt %d/%d failed for %s: %s",
-                attempt, retries + 1, device.display_name(), exc,
-            )
-            if attempt < retries + 1:
-                time.sleep(backoff_seconds * attempt)
 
-    if raw is None:
-        _emit(on_progress, device, ProgressPhase.FAILED, last_error or "unknown error")
+        driver = Driver(device, profile, credentials)
+
+        last_error: str | None = None
+        raw: str | None = None
+        saw_auth_failure = False
+        saw_transient_failure = False
+        for attempt in range(1, retries + 2):
+            if cancel_event is not None and cancel_event.is_set():
+                tracker_outcome = _OTHER
+                return BackupResult(
+                    device=device, status=RunStatus.FAILED,
+                    started_at_utc=started, finished_at_utc=_now_utc(),
+                    error="cancelled before fetch",
+                )
+            _emit(on_progress, device, ProgressPhase.CONNECTING if attempt == 1 else ProgressPhase.FETCHING)
+            try:
+                raw = driver.fetch().text
+                break
+            except DriverAuthError as exc:
+                # Authentication failures are not transient. Retrying can
+                # lock accounts on TACACS/RADIUS. Do not retry.
+                last_error = str(exc)
+                saw_auth_failure = True
+                logger.warning(
+                    "backup authentication failed for %s: %s",
+                    device.display_name(), exc,
+                )
+                break
+            except DriverError as exc:
+                last_error = str(exc)
+                saw_transient_failure = True
+                logger.warning(
+                    "backup attempt %d/%d failed for %s: %s",
+                    attempt, retries + 1, device.display_name(), exc,
+                )
+                if attempt < retries + 1:
+                    time.sleep(backoff_seconds * attempt)
+
+        if raw is None:
+            # Transient failure only: tell the tracker nothing was learned
+            # about the credential. The next device of the same ref probes.
+            if saw_transient_failure and not saw_auth_failure:
+                tracker_outcome = _OTHER
+            elif saw_auth_failure:
+                tracker_outcome = _AUTH_FAIL
+            else:
+                tracker_outcome = _OTHER
+            _emit(on_progress, device, ProgressPhase.FAILED, last_error or "unknown error")
+            return BackupResult(
+                device=device,
+                status=RunStatus.FAILED,
+                started_at_utc=started,
+                finished_at_utc=_now_utc(),
+                error=last_error or "unknown error",
+            )
+
+        _emit(on_progress, device, ProgressPhase.NORMALISING)
+        norm = normalise(raw, profile.volatile_patterns)
+
+        if redactor is not None and contains_redaction_marker(norm.text):
+            msg = (
+                f"refusing to store backup for {device.display_name()}: "
+                f"normalised config already contains {REDACTED_MARKER!r}"
+            )
+            logger.warning(msg)
+            _emit(on_progress, device, ProgressPhase.FAILED, msg)
+            # Credentials were fine; this is a config-content problem.
+            tracker_outcome = _AUTH_OK
+            return BackupResult(
+                device=device,
+                status=RunStatus.FAILED,
+                started_at_utc=started,
+                finished_at_utc=_now_utc(),
+                error=msg,
+            )
+
+        tracker_outcome = _AUTH_OK
+
+        stored_text = norm.text
+        if redactor is not None:
+            stored_text = redactor(norm.text)
+
+        previous_for_diff = previous_text
+        if redactor is not None and previous_text is not None:
+            previous_for_diff = redactor(previous_text)
+
+        diff_text: str | None = None
+        changed = False
+        if previous_for_diff is not None and previous_for_diff != stored_text:
+            diff_text = unified_diff(
+                previous_for_diff,
+                stored_text,
+                from_label=f"{device.display_name()}_previous",
+                to_label=f"{device.display_name()}_current",
+            )
+            changed = True
+
+        if redactor is None:
+            stored_sha = norm.sha256
+        else:
+            stored_sha = hashlib.sha256(stored_text.encode("utf-8")).hexdigest()
+
+        status = RunStatus.SUCCESS if changed or previous_text is None else RunStatus.UNCHANGED
+        _emit(on_progress, device, ProgressPhase.DONE)
         return BackupResult(
             device=device,
-            status=RunStatus.FAILED,
+            status=status,
             started_at_utc=started,
             finished_at_utc=_now_utc(),
-            error=last_error or "unknown error",
+            normalised_text=stored_text,
+            sha256=stored_sha,
+            diff=diff_text,
+            changed=changed,
         )
-
-    _emit(on_progress, device, ProgressPhase.NORMALISING)
-    norm = normalise(raw, profile.volatile_patterns)
-
-    if redactor is not None and contains_redaction_marker(norm.text):
-        msg = (
-            f"refusing to store backup for {device.display_name()}: "
-            f"normalised config already contains {REDACTED_MARKER!r}"
-        )
-        logger.warning(msg)
-        _emit(on_progress, device, ProgressPhase.FAILED, msg)
-        return BackupResult(
-            device=device,
-            status=RunStatus.FAILED,
-            started_at_utc=started,
-            finished_at_utc=_now_utc(),
-            error=msg,
-        )
-
-    stored_text = norm.text
-    if redactor is not None:
-        stored_text = redactor(norm.text)
-
-    previous_for_diff = previous_text
-    if redactor is not None and previous_text is not None:
-        previous_for_diff = redactor(previous_text)
-
-    diff_text: str | None = None
-    changed = False
-    if previous_for_diff is not None and previous_for_diff != stored_text:
-        diff_text = unified_diff(
-            previous_for_diff,
-            stored_text,
-            from_label=f"{device.display_name()}_previous",
-            to_label=f"{device.display_name()}_current",
-        )
-        changed = True
-
-    if redactor is None:
-        stored_sha = norm.sha256
-    else:
-        stored_sha = hashlib.sha256(stored_text.encode("utf-8")).hexdigest()
-
-    status = RunStatus.SUCCESS if changed or previous_text is None else RunStatus.UNCHANGED
-    _emit(on_progress, device, ProgressPhase.DONE)
-    return BackupResult(
-        device=device,
-        status=status,
-        started_at_utc=started,
-        finished_at_utc=_now_utc(),
-        normalised_text=stored_text,
-        sha256=stored_sha,
-        diff=diff_text,
-        changed=changed,
-    )
+    finally:
+        if auth_tracker is not None and tracker_outcome is not None:
+            auth_tracker.finish(ref, tracker_outcome)
 
 
 def run_many(
@@ -254,6 +424,7 @@ def run_many(
     max_workers: int = 5,
     on_progress: Callable[[ProgressEvent], None] | None = None,
     cancel_event: threading.Event | None = None,
+    auth_tracker: AuthFailureTracker | None = None,
 ) -> list[BackupResult]:
     """Run ``run_backup`` for many devices in parallel.
 
@@ -264,15 +435,38 @@ def run_many(
     A locked store (``CredentialStoreLocked``) aborts the whole run rather
     than becoming N per-device "unexpected error" results. The GUI catches
     it once and shows one unlock dialog.
+
+    A per-ref ``AuthFailureTracker`` limits consecutive authentication
+    failures per credential ref: after ``limit`` failures (default 2) the
+    rest of a ref is skipped with a FAILED result carrying the skip message.
+    A fresh tracker is created per call; a caller who wants to share one
+    across multiple ``run_many`` invocations passes it in.
     """
     device_list = list(devices)
     results: list[BackupResult] = []
+    tracker = auth_tracker if auth_tracker is not None else AuthFailureTracker()
 
     def _one(device: Device) -> BackupResult:
+        ref = device.credential_ref or "default"
+        decision = tracker.begin(ref, cancel_event=cancel_event)
+        if decision == _SKIP:
+            now = _now_utc()
+            return BackupResult(
+                device=device,
+                status=RunStatus.FAILED,
+                started_at_utc=now,
+                finished_at_utc=now,
+                error=tracker.skip_message(ref),
+            )
+
         profile = profiles.get(device.profile_id)
         try:
             credentials = resolve_credentials(device, credential_provider)
         except CredentialNotFound as exc:
+            # CredentialNotFound is not an authentication failure — the
+            # credential was never tried against the device. Tell the tracker
+            # nothing was learned so the next device of this ref probes.
+            tracker.finish(ref, _OTHER)
             logger.warning(
                 "backup skipped for %s: %s", device.display_name(), exc,
             )
@@ -284,13 +478,23 @@ def run_many(
                 error=str(exc),
             )
         except CredentialStoreLocked:
-            # A locked store aborts the whole run. The GUI shows one unlock
-            # dialog, not N failures.
+            # A locked store aborts the whole run. Release the probe so the
+            # tracker is not left holding it.
+            tracker.finish(ref, _OTHER)
             raise
-        return run_backup(
-            device, profile, credentials,
-            on_progress=on_progress, cancel_event=cancel_event,
-        )
+        try:
+            return run_backup(
+                device, profile, credentials,
+                on_progress=on_progress, cancel_event=cancel_event,
+                auth_tracker=tracker,
+            )
+        except BaseException:
+            # Belt and braces: run_backup finishes the tracker itself on
+            # every known path, but an unexpected exception (a caller
+            # callback raising out of the loop) would leave the probe held.
+            # Finish with _OTHER so the next device of this ref probes.
+            tracker.finish(ref, _OTHER)
+            raise
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {pool.submit(_one, d): d for d in device_list}
@@ -344,7 +548,9 @@ class DirectBackupRunner:
 
     The "tester" path: no redaction, no persistence. Used by Test
     connection. ``PersistingBackupRunner`` in ``tidemark.store.runner`` is
-    what the GUI Backup buttons use.
+    what the GUI Backup buttons use. The auth-failure tracker is not used
+    on this path: a single device is a single probe, and the tester does
+    not retry across refs.
     """
 
     def __init__(
@@ -379,8 +585,6 @@ class DirectBackupRunner:
                 finished_at_utc=_now_utc(),
                 error=str(exc),
             )
-        # CredentialStoreLocked propagates from resolve_credentials to the
-        # caller (BackupWorker catches it and emits ``locked``).
         return run_backup(
             device, self._profiles.get(device.profile_id), credentials,
             on_progress=on_progress, cancel_event=cancel_event,

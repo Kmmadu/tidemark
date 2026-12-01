@@ -44,10 +44,24 @@ class DashboardPage(QWidget):
         self._parked_workers: list[BackupWorker] = []
         self._retry_guard: RetryOnce | None = None
 
+        # Banner: daemon status. Rewritten on every refresh; a backup
+        # failure must not go here, because refresh() would erase it.
         self._banner = QLabel("")
         self._banner.setStyleSheet(
-            "background-color: #f4d03f; color: black; padding: 6px; border-radius: 6px;")
+            "background-color: #f4d03f; color: black; padding: 6px; "
+            "border-radius: 6px;"
+        )
         self._banner.setVisible(False)
+
+        # Error label: the last backup failure or locked-cancel. Separate
+        # from the banner so refresh() does not overwrite it (F11). Cleared
+        # on the next worker done and on the next finished_all.
+        self._error_label = QLabel("")
+        self._error_label.setStyleSheet(
+            "background-color: #f4c4c4; color: black; padding: 6px; "
+            "border-radius: 6px;"
+        )
+        self._error_label.setVisible(False)
 
         title = QLabel("Dashboard")
         title.setObjectName("title")
@@ -56,6 +70,7 @@ class DashboardPage(QWidget):
 
         header = QVBoxLayout()
         header.addWidget(self._banner)
+        header.addWidget(self._error_label)
         header.addWidget(title)
         header.addWidget(subtitle)
 
@@ -144,13 +159,12 @@ class DashboardPage(QWidget):
 
     def _on_backup_all(self) -> None:
         self._backup_all.setEnabled(False)
+        self._error_label.setVisible(False)
         self._retry_guard = RetryOnce()
         self._attempt_backup_all()
 
     def _attempt_backup_all(self) -> None:
         worker = BackupWorker(self._runner)
-        # Set BEFORE wiring so the first event from this worker passes the
-        # guard.
         self._worker = worker
 
         worker.done.connect(guarded(self, worker, self._on_worker_done))
@@ -160,16 +174,16 @@ class DashboardPage(QWidget):
         worker.run_all()
 
     def _on_worker_finished_all(self, _results) -> None:  # noqa: ANN001
+        self._error_label.setVisible(False)
         self.refresh()
 
     def _on_worker_failed(self, msg: str) -> None:
-        self._banner.setText(msg)
-        self._banner.setVisible(True)
+        # Failure goes on the error label, not the banner. refresh() would
+        # overwrite the banner with the daemon status.
+        self._error_label.setText(msg)
+        self._error_label.setVisible(True)
 
     def _on_worker_locked(self) -> None:
-        # Park the old worker for disposal; clear ``self._worker`` so the
-        # old worker's queued ``done`` cannot re-enable the button or fire
-        # any other handler.
         park_worker(self._worker, self._parked_workers)
         self._worker = None
 
@@ -181,8 +195,8 @@ class DashboardPage(QWidget):
 
         self._retry_guard = None
         self._backup_all.setEnabled(True)
-        self._banner.setText("the credential store is locked")
-        self._banner.setVisible(True)
+        self._error_label.setText("the credential store is locked")
+        self._error_label.setVisible(True)
 
     def _on_worker_done(self) -> None:
         self._worker = None
@@ -191,6 +205,5 @@ class DashboardPage(QWidget):
         self.refresh()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
-        # Drop the guard so a late event from a live worker is dropped.
         self._worker = None
         super().closeEvent(event)

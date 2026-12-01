@@ -52,6 +52,13 @@ M3.1-4g-2:
   ``REDACTION_COVERED_PROFILES``, ``run_backup`` refuses before any fetch.
   ``backup_and_persist`` records the run row via ``record_failed_run`` as
   usual, so the failure is visible in the runs list and the CLI.
+
+M3.1-4j:
+- ``backup_and_persist`` accepts an optional ``auth_tracker`` and passes it
+  to ``run_backup``. The tracker limits per-ref failed logins within a run;
+  the CLI and the persisting runner share one across all devices of a
+  user-initiated action. The persisted cross-process cooldown is an M4
+  prerequisite, not this patch.
 """
 
 from __future__ import annotations
@@ -62,7 +69,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from tidemark.core.credentials import Credentials
-from tidemark.core.engine import run_backup
+from tidemark.core.engine import AuthFailureTracker, run_backup
 from tidemark.core.models import (
     BackupResult,
     BackupRun,
@@ -125,6 +132,7 @@ def backup_and_persist(
     state_dir: Path,
     previous_text: str | None = None,
     retries: int = 2,
+    auth_tracker: AuthFailureTracker | None = None,
 ) -> BackupResult:
     """Run a backup, persist the snapshot, record the run.
 
@@ -136,6 +144,12 @@ def backup_and_persist(
     the redacted text, and the diff is between two redacted texts (both the
     previous snapshot read from git and the current fetch). ``store_raw`` is
     read once, inside the lock, before ``run_backup`` is called.
+
+    When ``auth_tracker`` is supplied, ``run_backup`` records the fetch
+    outcome on it, so the caller can skip the remaining devices of a ref
+    after two auth failures. A fresh tracker per user-initiated action; the
+    CLI passes one across the whole ``--all`` loop, and
+    ``PersistingBackupRunner.run_all`` constructs one per call.
     """
     if device.id is None:
         raise ValueError("device.id is required; add the device to the repo first")
@@ -164,6 +178,7 @@ def backup_and_persist(
             previous_text=previous_text,
             redactor=redactor,
             retries=retries,
+            auth_tracker=auth_tracker,
         )
 
         # FAILED result: one code path writes the run row.

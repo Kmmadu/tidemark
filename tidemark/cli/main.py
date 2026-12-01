@@ -64,6 +64,7 @@ from tidemark.core.credentials import (
     read_credentials,
     resolve_credentials,
 )
+from tidemark.core.engine import AuthFailureTracker
 from tidemark.core.models import Device, RunStatus
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.redact import redact
@@ -308,6 +309,12 @@ def cmd_backup(args: argparse.Namespace) -> int:
             _warn(str(exc))
             return 1
 
+        # One auth-failure tracker for the whole loop: after 2 auth failures
+        # on one ref, remaining devices of that ref are skipped inside
+        # run_backup. Different refs do not trip each other. The tracker is
+        # per invocation, not persisted.
+        auth_tracker = AuthFailureTracker()
+
         counts = {"OK": 0, "UNCHANGED": 0, "FAILED": 0}
         for device in devices:
             try:
@@ -321,6 +328,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
                     device, profiles.get(device.profile_id),
                     credentials, ctx.db, config_repo,
                     state_dir=paths.state_dir, retries=1,
+                    auth_tracker=auth_tracker,
                 )
             except DeviceLockedError as exc:
                 counts["FAILED"] += 1

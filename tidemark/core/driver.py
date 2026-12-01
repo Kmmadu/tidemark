@@ -20,6 +20,14 @@ M3.1-4 A1:
   distinct from the base ``DriverError``. Authentication failures are not
   transient (retrying can lock TACACS/RADIUS accounts), so ``run_backup``
   does not retry them.
+
+M3.1-4j:
+- A failed ``conn.enable()`` was raised as a plain ``DriverError`` and
+  retried, which is the same account-lockout risk as a failed login. Split
+  by cause: ``NetmikoAuthenticationException`` and ``ValueError`` (netmiko
+  raises ``ValueError("Failed to enter enable mode...")`` for a wrong
+  enable secret) are auth failures and are not retried. Timeouts and other
+  errors remain transient and are retried.
 """
 
 from __future__ import annotations
@@ -125,7 +133,22 @@ class Driver:
         if self._profile.requires_enable:
             try:
                 conn.enable()
+            except NetmikoAuthenticationException as exc:
+                # A wrong enable secret raises the same exception class as a
+                # wrong login in some netmiko versions. Treat as auth: do not
+                # retry.
+                raise DriverAuthError(
+                    f"enable failed for {self._device.host}: {exc}"
+                ) from exc
+            except ValueError as exc:
+                # Netmiko raises ValueError("Failed to enter enable mode...")
+                # when the enable secret is refused. That is an auth failure
+                # regardless of the exception class it uses. Do not retry.
+                raise DriverAuthError(
+                    f"enable failed for {self._device.host}: {exc}"
+                ) from exc
             except Exception as exc:  # noqa: BLE001
+                # Timeouts and everything else: transient, retryable.
                 raise DriverError(f"enable failed: {exc}") from exc
 
         for cmd in self._profile.pre_commands:
