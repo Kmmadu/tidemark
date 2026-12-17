@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tidemark.core import driver as driver_mod
+from tidemark.core.engine import AUTH_OK, AuthFailureTracker
 from tidemark.core.models import Device, RunStatus
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.store.credentials import (
@@ -356,10 +357,21 @@ def test_run_all_three_concurrent_commits_no_git_race(tmp_path: Path) -> None:
     provider = _provider(db, tmp_path)
     # Fresh device list from the repo so host edits are picked up.
     devices = DeviceRepo(db).list()
+    # All three devices share the "default" credential. An unproven ref is
+    # probed by ONE device first (the anti-lockout breaker), so the three
+    # threads would never meet at the barrier. Start with the ref already
+    # proven, exactly as it is once any device on it has logged in, so the
+    # test keeps exercising what it is for: three overlapping git commits.
+    def _proven_tracker() -> AuthFailureTracker:
+        tracker = AuthFailureTracker()
+        tracker.begin("default").finish(AUTH_OK)
+        return tracker
+
     runner = PersistingBackupRunner(
         db, repo, ProfileRegistry(), provider, paths.state_dir,
         lambda: [d for d in devices],
         max_workers=3,
+        auth_tracker_factory=_proven_tracker,
     )
 
     import threading
