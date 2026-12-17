@@ -13,7 +13,8 @@ Flow:
    ``risk_flags`` and ``plan_hash``. Does **not** open SSH.
 
 2. ``apply_restore()`` takes a plan and the token the user typed. It:
-   - Refuses if the profile's ``restore`` is ``none`` or ``file_import``.
+   - Refuses if the profile's ``restore`` is ``none`` or ``file_import``,
+     or if the profile is not in ``RESTORE_SUPPORTED_PROFILES`` (4k).
    - Refuses if the target snapshot is a pre-restore.
    - Refuses if the target snapshot is redacted (M3.1).
    - Takes the per-device lock (M3.1-5b). Fails fast if already held.
@@ -27,6 +28,9 @@ Flow:
    - Fetches the live running config (M3.1-5b step 5). If this fails, no
      device state has been touched; the attempt is ``FAILED``.
    - Refuses if ``plan_hash`` does not match the live current state.
+   - Refuses if live fetch #2 (the pre-restore snapshot) differs from fetch
+     #1 (the staleness check): the device changed while the restore was being
+     prepared (4k).
    - Writes a ``pending`` row to ``restore_attempts``.
    - Captures a pre-restore snapshot (via ``ConfigRepo.store_pre_restore``,
      using the second live fetch, so the snapshot is the actual device
@@ -57,6 +61,23 @@ M3.1-4 A1:
 - ``ConnectHandler`` kwargs honour ``credentials.enable_secret`` when the
   profile requires enable, falling back to ``credentials.password`` for
   backward compatibility.
+
+M3.1-4k (minimal):
+- ``RESTORE_SUPPORTED_PROFILES`` is the allowlist of profiles whose restore
+  is implemented. ``apply_restore`` sends Cisco IOS commands
+  (``configure terminal``, ``end``, ``write memory``, ``show running-config``)
+  whatever the profile, so ``restore: cli_delta`` in a YAML is not enough:
+  a user profile for another vendor must not be able to receive them. Checked
+  in ``plan_restore`` and again at the top of ``apply_restore``, which can be
+  handed a plan that was not built by ``plan_restore``.
+- Live fetch #2 must normalise to the same sha256 as fetch #1. Otherwise the
+  pre-restore snapshot would not be the state the plan was checked against.
+  The attempt row already exists at that point, so it is finished ``FAILED``
+  (nothing was sent) and ``RestorePlanStaleError`` is raised.
+- Not changed, on purpose: no attempt row is written for failures before the
+  device is touched (a read-only fetch is not a restore; see
+  ``tests/core/test_restore_live_fetch.py``). The row exists before the
+  first command is sent, which is what the audit trail needs.
 
 M3.1-4g:
 - ``plan_restore`` refuses when ``current_text`` contains ``REDACTED_MARKER``.
@@ -107,6 +128,20 @@ from tidemark.store.restore_attempts import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Profiles whose restore is implemented. The apply path is written for Cisco
+# IOS, so this is an allowlist keyed on the profile id, not a property a YAML
+# file can switch on. Adding a vendor means writing and testing its apply
+# path, then adding its id here.
+RESTORE_SUPPORTED_PROFILES: frozenset[str] = frozenset({"cisco_ios"})
+
+
+def _require_supported_for_restore(profile: VendorProfile) -> None:
+    if profile.id not in RESTORE_SUPPORTED_PROFILES:
+        raise RestoreModeError(
+            f"restore is only supported for {sorted(RESTORE_SUPPORTED_PROFILES)} "
+            f"in v0.1; profile {profile.id!r} is not supported"
+        )
 
 
 # ── Exceptions ──────────────────────────────────────────────────────────────
@@ -275,6 +310,7 @@ def plan_restore(
             f"profile {profile.id!r} has restore=file_import; "
             f"file-import restore is not implemented in M2"
         )
+    _require_supported_for_restore(profile)
 
     snap_repo = SnapshotRepo(db)
     target = snap_repo.get_by_id(target_snapshot_id)
@@ -409,6 +445,11 @@ def apply_restore(
         if on_progress is not None:
             on_progress(msg)
 
+    # 0. Allowlist. A plan is a plain object and can be built or edited by a
+    # caller other than plan_restore, so apply does not trust that it was
+    # checked there.
+    _require_supported_for_restore(plan.profile)
+
     # 1. Confirmation checks (no state, no device access — safe without a lock).
     if plan.confirm_token != typed_token:
         raise RestoreConfirmationError(
@@ -504,6 +545,21 @@ def apply_restore(
                 f"snapshot: {exc}"
             ) from exc
         pre_norm = normalise(pre_result.text, plan.profile.volatile_patterns)
+
+        # Fetch #1 passed the staleness check; fetch #2 is what the
+        # pre-restore snapshot will contain and what a rollback returns to.
+        # If they differ the device changed in between, and the snapshot is
+        # not the state the plan was checked against. Nothing has been sent.
+        if pre_norm.sha256 != live_norm.sha256:
+            attempt_repo.finish(
+                attempt.id or 0, AttemptOutcome.FAILED,
+                notes="device configuration changed between the staleness "
+                      "check and the pre-restore snapshot; nothing was sent",
+            )
+            raise RestorePlanStaleError(
+                "device configuration changed while the restore was being "
+                "prepared; nothing was sent. Re-run restore-plan."
+            )
 
         try:
             _notify("writing pre-restore snapshot")
