@@ -59,6 +59,13 @@ M3.1-4j:
   the CLI and the persisting runner share one across all devices of a
   user-initiated action. The persisted cross-process cooldown is an M4
   prerequisite, not this patch.
+
+M3.1-4j-fix:
+- The parameter is now ``auth_ticket`` (an ``AuthTicket`` from
+  ``AuthFailureTracker.begin``), not ``auth_tracker``. The caller owns the
+  ticket and releases it in a ``finally``: ``DeviceLockedError`` is raised
+  here, before ``run_backup`` is entered, so ``run_backup`` cannot release
+  the ticket for that path.
 """
 
 from __future__ import annotations
@@ -69,7 +76,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from tidemark.core.credentials import Credentials
-from tidemark.core.engine import AuthFailureTracker, run_backup
+from tidemark.core.engine import AuthTicket, run_backup
 from tidemark.core.models import (
     BackupResult,
     BackupRun,
@@ -132,7 +139,7 @@ def backup_and_persist(
     state_dir: Path,
     previous_text: str | None = None,
     retries: int = 2,
-    auth_tracker: AuthFailureTracker | None = None,
+    auth_ticket: AuthTicket | None = None,
 ) -> BackupResult:
     """Run a backup, persist the snapshot, record the run.
 
@@ -145,11 +152,13 @@ def backup_and_persist(
     previous snapshot read from git and the current fetch). ``store_raw`` is
     read once, inside the lock, before ``run_backup`` is called.
 
-    When ``auth_tracker`` is supplied, ``run_backup`` records the fetch
+    When ``auth_ticket`` is supplied, ``run_backup`` records the fetch
     outcome on it, so the caller can skip the remaining devices of a ref
     after two auth failures. A fresh tracker per user-initiated action; the
     CLI passes one across the whole ``--all`` loop, and
-    ``PersistingBackupRunner.run_all`` constructs one per call.
+    ``PersistingBackupRunner.run_all`` constructs one per call. The caller
+    obtained the ticket from ``begin`` and releases it in its own ``finally``
+    (this function can raise ``DeviceLockedError`` before ``run_backup``).
     """
     if device.id is None:
         raise ValueError("device.id is required; add the device to the repo first")
@@ -178,7 +187,7 @@ def backup_and_persist(
             previous_text=previous_text,
             redactor=redactor,
             retries=retries,
-            auth_tracker=auth_tracker,
+            auth_ticket=auth_ticket,
         )
 
         # FAILED result: one code path writes the run row.
@@ -213,7 +222,7 @@ def backup_and_persist(
                     kind="normal",
                     is_redacted=not store_raw,
                 )
-                setattr(snap, "commit_sha", commit_sha)  # noqa: B010
+                snap.commit_sha = commit_sha
                 snapshot_repo.add(snap)
                 snapshot_id = snap.id
                 created_new_snapshot = True

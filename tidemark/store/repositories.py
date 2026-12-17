@@ -7,6 +7,7 @@ Thin repositories over the SQLite tables. No SQL outside this module.
 from __future__ import annotations
 
 import re
+import sqlite3
 from datetime import UTC, datetime
 
 from tidemark.core.models import (
@@ -18,10 +19,26 @@ from tidemark.core.models import (
 from tidemark.store.db import Database
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_REF_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class InvalidDeviceNameError(ValueError):
     """Raised when a device name fails ``^[A-Za-z0-9._-]+$``."""
+
+
+class InvalidDeviceFieldError(ValueError):
+    """Raised when a device field is invalid (host, port, credential_ref)."""
+
+
+class DeviceHasRestoreHistory(RuntimeError):
+    """Raised when a device cannot be deleted because of restore history.
+
+    ``restore_attempts`` cascades from ``devices``, but the audit trail is
+    the reason we keep the device: deleting the device would either fail
+    on the FK (the schema does not cascade restore_attempt_acks) or silently
+    erase the record that a restore happened. The operator can disable the
+    device instead, or resolve the restore attempts first.
+    """
 
 
 def _utc_iso(dt: datetime) -> str:
@@ -41,6 +58,44 @@ def _validate_name(name: str) -> None:
         )
 
 
+def _validate_host(host: str) -> None:
+    if not host:
+        raise InvalidDeviceFieldError("host must be non-empty")
+    if any(c.isspace() for c in host):
+        raise InvalidDeviceFieldError(
+            f"host {host!r} contains whitespace"
+        )
+
+
+def _validate_port(port: int) -> None:
+    if not isinstance(port, int) or isinstance(port, bool):
+        raise InvalidDeviceFieldError(
+            f"port must be an int, got {type(port).__name__}"
+        )
+    if not 1 <= port <= 65535:
+        raise InvalidDeviceFieldError(
+            f"port {port} out of range; must be 1-65535"
+        )
+
+
+def _validate_credential_ref(ref: str | None) -> None:
+    """Reject ``None``, empty and pattern-mismatched refs.
+
+    The ``devices.credential_ref`` column is ``NOT NULL``; ``None`` fails
+    at the INSERT. The validator matches the schema: a device always has a
+    credential ref. ``resolve_credentials`` treats ``None`` as ``"default"``
+    for callers that bypass this check, but the store does not accept it.
+    """
+    if ref is None or ref == "":
+        raise InvalidDeviceFieldError(
+            "credential_ref is required; use 'default' if the device uses "
+            "the shared default credential"
+        )
+    if not _REF_RE.match(ref):
+        raise InvalidDeviceFieldError(
+            f"invalid credential_ref {ref!r}; must match ^[A-Za-z0-9._-]+$"
+        )
+
 class DeviceRepo:
     """CRUD for the ``devices`` table."""
 
@@ -49,6 +104,9 @@ class DeviceRepo:
 
     def add(self, device: Device) -> Device:
         _validate_name(device.name)
+        _validate_host(device.host)
+        _validate_port(device.port)
+        _validate_credential_ref(device.credential_ref)
         now = _utc_iso(datetime.now(UTC))
         cur = self._db.conn.execute(
             """
@@ -70,6 +128,9 @@ class DeviceRepo:
         if device.id is None:
             raise ValueError("cannot update a device with no id")
         _validate_name(device.name)
+        _validate_host(device.host)
+        _validate_port(device.port)
+        _validate_credential_ref(device.credential_ref)
         now = _utc_iso(datetime.now(UTC))
         self._db.conn.execute(
             """
@@ -105,7 +166,41 @@ class DeviceRepo:
         return [_row_to_device(r) for r in self._db.conn.execute(sql)]
 
     def delete(self, device_id: int) -> None:
-        self._db.conn.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+        """Delete a device, or raise ``DeviceHasRestoreHistory``.
+
+        ``restore_attempts`` cascades from ``devices``, but
+        ``restore_attempt_acks`` does not, so a device with acknowledged
+        attempts raises ``IntegrityError`` from the raw delete. Even a device
+        with attempts that have no acks should not be deleted silently: the
+        attempts are the audit trail that a restore happened. Both cases
+        raise ``DeviceHasRestoreHistory`` and the caller decides (disable,
+        or resolve the attempts first).
+
+        A race between the count and the delete is possible (another
+        process inserts an attempt between the two). The raw
+        ``IntegrityError`` is caught and mapped to the same exception so the
+        caller has one failure mode to handle.
+        """
+        row = self._db.conn.execute(
+            "SELECT COUNT(*) AS c FROM restore_attempts WHERE device_id = ?",
+            (device_id,),
+        ).fetchone()
+        n = int(row["c"]) if row else 0
+        if n > 0:
+            raise DeviceHasRestoreHistory(
+                f"device {device_id} has {n} restore attempt(s); "
+                f"disable it instead, or resolve the attempts first "
+                f"(`tidemark restore resolve <id> --note '...'`)"
+            )
+        try:
+            self._db.conn.execute(
+                "DELETE FROM devices WHERE id = ?", (device_id,)
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DeviceHasRestoreHistory(
+                f"device {device_id} has restore history; "
+                f"disable it instead, or resolve the attempts first"
+            ) from exc
 
 
 class SnapshotRepo:
@@ -129,7 +224,7 @@ class SnapshotRepo:
                 snapshot.path,
                 snapshot.size,
                 snapshot.kind,
-                getattr(snapshot, "commit_sha", None),
+                snapshot.commit_sha,
                 int(snapshot.is_redacted),
             ),
         )
@@ -311,7 +406,7 @@ def _row_to_device(row) -> Device:  # noqa: ANN001 - sqlite3.Row
 
 
 def _row_to_snapshot(row) -> Snapshot:  # noqa: ANN001
-    snap = Snapshot(
+    return Snapshot(
         id=int(row["id"]),
         device_id=int(row["device_id"]),
         taken_at_utc=_from_iso(row["taken_at_utc"]),
@@ -320,9 +415,8 @@ def _row_to_snapshot(row) -> Snapshot:  # noqa: ANN001
         size=int(row["size"]),
         kind=row["kind"],
         is_redacted=bool(row["is_redacted"]),
+        commit_sha=row["commit_sha"],
     )
-    setattr(snap, "commit_sha", row["commit_sha"])  # noqa: B010 - extend dataclass
-    return snap
 
 
 def _row_to_run(row) -> BackupRun:  # noqa: ANN001

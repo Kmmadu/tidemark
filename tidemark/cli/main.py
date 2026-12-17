@@ -7,6 +7,9 @@ Commands
 ────────
   tidemark init
   tidemark device add NAME [flags] | list
+                   edit NAME [flags]
+                   remove NAME [--yes]
+                   enable NAME | disable NAME
   tidemark backup [--all | --device NAME] [--use-env-credentials]
   tidemark history --device NAME
   tidemark diff DEVICE [--from ID --to ID]
@@ -54,6 +57,7 @@ import argparse
 import logging
 import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 from tidemark import __version__
@@ -64,7 +68,7 @@ from tidemark.core.credentials import (
     read_credentials,
     resolve_credentials,
 )
-from tidemark.core.engine import AuthFailureTracker
+from tidemark.core.engine import OTHER, AuthFailureTracker
 from tidemark.core.models import Device, RunStatus
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.redact import redact
@@ -101,13 +105,16 @@ from tidemark.store.locks import DeviceLockedError
 from tidemark.store.paths import Paths, default_paths
 from tidemark.store.repositories import (
     CredentialRefsRepo,
+    DeviceHasRestoreHistory,
     DeviceRepo,
+    InvalidDeviceFieldError,
+    InvalidDeviceNameError,
     RunRepo,
     SettingsRepo,
     SnapshotRepo,
 )
 from tidemark.store.restore_attempts import AttemptOutcome, RestoreAttemptsRepo
-from tidemark.store.service import backup_and_persist
+from tidemark.store.service import backup_and_persist, record_failed_run
 
 logger = logging.getLogger(__name__)
 
@@ -247,7 +254,11 @@ def cmd_device_add(args: argparse.Namespace) -> int:
             group=args.group, enabled=not args.disabled,
             custom_command=args.custom_command,
         )
-        repo.add(device)
+        try:
+            repo.add(device)
+        except (InvalidDeviceNameError, InvalidDeviceFieldError) as exc:
+            _warn(str(exc))
+            return 1
         print(f"added device {device.name} ({device.host}:{device.port}, "
               f"profile={device.profile_id})")
         return 0
@@ -274,6 +285,127 @@ def cmd_device_list(_args: argparse.Namespace) -> int:
     finally:
         ctx.close()
 
+def cmd_device_edit(args: argparse.Namespace) -> int:
+    """Edit a device's host, port, profile, group, credential_ref or command.
+
+    Only fields whose flag is supplied are changed; the rest are copied from
+    the on-disk row. This makes `tidemark device edit chr-lab --host 10.0.0.5`
+    a safe, idempotent update that does not blank the other fields.
+    """
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        repo = DeviceRepo(ctx.db)
+        device = repo.get_by_name(args.name)
+        if device is None:
+            _warn(f"device {args.name!r} not found")
+            return 1
+        if args.host is not None:
+            device.host = args.host
+        if args.port is not None:
+            device.port = int(args.port)
+        if args.profile is not None:
+            profiles = ProfileRegistry(
+                user_profiles_dir=paths.user_profiles_dir)
+            try:
+                profiles.get(args.profile)
+            except KeyError:
+                _warn(
+                    f"unknown profile {args.profile!r}; known: {profiles.ids()}"
+                )
+                return 1
+            device.profile_id = args.profile
+        if args.group is not None:
+            device.group = args.group or None
+        if args.credential_ref is not None:
+            device.credential_ref = args.credential_ref
+        if args.custom_command is not None:
+            device.custom_command = args.custom_command or None
+        try:
+            repo.update(device)
+        except (InvalidDeviceNameError, InvalidDeviceFieldError) as exc:
+            _warn(str(exc))
+            return 1
+        print(
+            f"updated device {device.name} ({device.host}:{device.port}, "
+            f"profile={device.profile_id})"
+        )
+        return 0
+    finally:
+        ctx.close()
+
+
+def cmd_device_remove(args: argparse.Namespace) -> int:
+    """Remove a device. Refused if it has restore history; use disable instead."""
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        repo = DeviceRepo(ctx.db)
+        device = repo.get_by_name(args.name)
+        if device is None:
+            _warn(f"device {args.name!r} not found")
+            return 1
+        if not args.yes:
+            answer = input(
+                f"Remove device {device.name!r}? Run rows and snapshot rows "
+                f"will be removed; git history is kept. [y/N]: "
+            ).strip().lower()
+            if answer != "y":
+                print("cancelled")
+                return 1
+        try:
+            repo.delete(device.id or 0)
+        except DeviceHasRestoreHistory as exc:
+            _warn(str(exc))
+            return 1
+        print(f"removed device {device.name!r}")
+        return 0
+    finally:
+        ctx.close()
+
+
+def cmd_device_enable(args: argparse.Namespace) -> int:
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        repo = DeviceRepo(ctx.db)
+        device = repo.get_by_name(args.name)
+        if device is None:
+            _warn(f"device {args.name!r} not found")
+            return 1
+        if device.enabled:
+            print(f"device {device.name!r} already enabled")
+            return 0
+        device.enabled = True
+        repo.update(device)
+        print(f"enabled device {device.name!r}")
+        return 0
+    finally:
+        ctx.close()
+
+
+def cmd_device_disable(args: argparse.Namespace) -> int:
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        repo = DeviceRepo(ctx.db)
+        device = repo.get_by_name(args.name)
+        if device is None:
+            _warn(f"device {args.name!r} not found")
+            return 1
+        if not device.enabled:
+            print(f"device {device.name!r} already disabled")
+            return 0
+        device.enabled = False
+        repo.update(device)
+        print(f"disabled device {device.name!r}")
+        return 0
+    finally:
+        ctx.close()
 
 def cmd_backup(args: argparse.Namespace) -> int:
     if not args.all and not args.device:
@@ -309,44 +441,60 @@ def cmd_backup(args: argparse.Namespace) -> int:
             _warn(str(exc))
             return 1
 
-        # One auth-failure tracker for the whole loop: after 2 auth failures
-        # on one ref, remaining devices of that ref are skipped inside
-        # run_backup. Different refs do not trip each other. The tracker is
-        # per invocation, not persisted.
+        # One auth-failure tracker for the whole loop. Before each device we
+        # ask it whether to proceed (``begin``); after two auth failures on
+        # one ref the remaining devices of that ref are skipped here, with a
+        # FAILED run row. Different refs do not trip each other. The tracker
+        # is per invocation, not persisted. Each device's ticket is released
+        # in a ``finally`` so no exit leaves it held.
         auth_tracker = AuthFailureTracker()
 
         counts = {"OK": 0, "UNCHANGED": 0, "FAILED": 0}
         for device in devices:
-            try:
-                credentials = resolve_credentials(device, provider)
-            except CredentialNotFound as exc:
+            ticket = auth_tracker.begin(device.credential_ref or "default")
+            if not ticket.proceed:
                 counts["FAILED"] += 1
-                print(f"[FAILED]     {device.name:<24}{redact(str(exc))}")
-                continue
-            try:
-                result = backup_and_persist(
-                    device, profiles.get(device.profile_id),
-                    credentials, ctx.db, config_repo,
-                    state_dir=paths.state_dir, retries=1,
-                    auth_tracker=auth_tracker,
+                msg = ticket.skip_message()
+                now = datetime.now(UTC)
+                record_failed_run(
+                    ctx.db, device,
+                    started_at_utc=now, finished_at_utc=now, error=msg,
                 )
-            except DeviceLockedError as exc:
-                counts["FAILED"] += 1
-                print(f"[BUSY]       {device.name:<24}{redact(str(exc))}")
+                print(f"[SKIPPED]    {device.name:<24}{redact(msg)}")
                 continue
-            except Exception as exc:  # noqa: BLE001
-                counts["FAILED"] += 1
-                print(f"[FAILED]     {device.name:<24}{redact(str(exc))}")
-                continue
-            if result.status is RunStatus.SUCCESS:
-                counts["OK"] += 1
-                print(f"[OK]         {device.name:<24}new snapshot")
-            elif result.status is RunStatus.UNCHANGED:
-                counts["UNCHANGED"] += 1
-                print(f"[UNCHANGED]  {device.name:<24}no config change")
-            else:
-                counts["FAILED"] += 1
-                print(f"[FAILED]     {device.name:<24}{redact(result.error or 'unknown')}")
+            try:
+                try:
+                    credentials = resolve_credentials(device, provider)
+                except CredentialNotFound as exc:
+                    counts["FAILED"] += 1
+                    print(f"[FAILED]     {device.name:<24}{redact(str(exc))}")
+                    continue
+                try:
+                    result = backup_and_persist(
+                        device, profiles.get(device.profile_id),
+                        credentials, ctx.db, config_repo,
+                        state_dir=paths.state_dir, retries=1,
+                        auth_ticket=ticket,
+                    )
+                except DeviceLockedError as exc:
+                    counts["FAILED"] += 1
+                    print(f"[BUSY]       {device.name:<24}{redact(str(exc))}")
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    counts["FAILED"] += 1
+                    print(f"[FAILED]     {device.name:<24}{redact(str(exc))}")
+                    continue
+                if result.status is RunStatus.SUCCESS:
+                    counts["OK"] += 1
+                    print(f"[OK]         {device.name:<24}new snapshot")
+                elif result.status is RunStatus.UNCHANGED:
+                    counts["UNCHANGED"] += 1
+                    print(f"[UNCHANGED]  {device.name:<24}no config change")
+                else:
+                    counts["FAILED"] += 1
+                    print(f"[FAILED]     {device.name:<24}{redact(result.error or 'unknown')}")
+            finally:
+                ticket.finish(OTHER)
         print(f"done: {counts['OK']} OK, {counts['UNCHANGED']} UNCHANGED, {counts['FAILED']} FAILED")
         return 0 if counts["FAILED"] == 0 else 1
     finally:
@@ -1066,6 +1214,33 @@ def _build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--disabled", action="store_true")
     p_add.set_defaults(func=cmd_device_add)
     dev_sub.add_parser("list", help="List devices.").set_defaults(func=cmd_device_list)
+
+    p_edit = dev_sub.add_parser("edit", help="Edit a device.")
+    p_edit.add_argument("name")
+    p_edit.add_argument("--host")
+    p_edit.add_argument("--port", type=int)
+    p_edit.add_argument("--profile")
+    p_edit.add_argument("--group")
+    p_edit.add_argument("--credential-ref")
+    p_edit.add_argument("--custom-command")
+    p_edit.set_defaults(func=cmd_device_edit)
+
+    p_rm = dev_sub.add_parser(
+        "remove",
+        help="Remove a device (refused if it has restore history).",
+    )
+    p_rm.add_argument("name")
+    p_rm.add_argument("--yes", action="store_true",
+                      help="Skip the confirmation prompt.")
+    p_rm.set_defaults(func=cmd_device_remove)
+
+    p_en = dev_sub.add_parser("enable", help="Enable a device.")
+    p_en.add_argument("name")
+    p_en.set_defaults(func=cmd_device_enable)
+
+    p_dis = dev_sub.add_parser("disable", help="Disable a device.")
+    p_dis.add_argument("name")
+    p_dis.set_defaults(func=cmd_device_disable)
 
     p_b = sub.add_parser("backup", help="Back up one or all devices.")
     p_b.add_argument("--all", action="store_true")

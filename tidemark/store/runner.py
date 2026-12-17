@@ -49,9 +49,18 @@ M3.1-4j:
   ``run_one`` in a loop (Backup now per device in sequence) shares one
   tracker across the action. When ``None``, a fresh tracker is created per
   call: correct for a single device, and a page that loops must pass one in.
-- ``run_one`` finishes the tracker with ``_OTHER`` on ``CredentialNotFound``
-  and ``CredentialStoreLocked`` so a probe is never left held by an early
-  return that skips the fetch.
+
+M3.1-4j-fix:
+- ``run_one`` now actually calls ``tracker.begin`` (the 4j patch created the
+  tracker and finished it, but nothing ever asked it whether to proceed, so
+  the breaker was inert here). It does so BEFORE resolving credentials.
+- A device the tracker refuses to start gets a FAILED result and, unless the
+  run was cancelled, a FAILED run row (``record_failed_run``). The message
+  never names the credential ref.
+- ``run_one`` owns its ticket and releases it in a ``finally``. That covers
+  ``CredentialNotFound``, ``CredentialStoreLocked`` and ``DeviceLockedError``
+  (which is raised in ``backup_and_persist`` before ``run_backup`` is
+  entered, so ``run_backup`` cannot release for it) and any unexpected error.
 
 Known limitation: ``backup_and_persist`` does not forward
 ``run_backup``'s ``on_progress`` callbacks, so the GUI only sees a start
@@ -72,7 +81,7 @@ from tidemark.core.credentials import (
     CredentialStoreLocked,
     resolve_credentials,
 )
-from tidemark.core.engine import _OTHER, AuthFailureTracker
+from tidemark.core.engine import OTHER, AuthFailureTracker, SkipReason
 from tidemark.core.models import BackupResult, Device, RunStatus
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.progress import ProgressEvent, ProgressPhase
@@ -158,42 +167,19 @@ class PersistingBackupRunner:
         ref = device.credential_ref or "default"
 
         started = _now_utc()
-        _emit(on_progress, device, ProgressPhase.CONNECTING)
-        try:
-            credentials = resolve_credentials(device, self._credential_provider)
-        except CredentialNotFound as exc:
-            tracker.finish(ref, _OTHER)
+        ticket = tracker.begin(ref, cancel_event=cancel_event)
+        if not ticket.proceed:
+            # The tracker refused: another device on this credential already
+            # failed to log in (or its login check never finished, or the run
+            # was cancelled). Nothing was sent to the device.
             finished = _now_utc()
-            record_failed_run(
-                self._db, device,
-                started_at_utc=started, finished_at_utc=finished,
-                error=str(exc),
-            )
-            _emit(on_progress, device, ProgressPhase.FAILED, str(exc))
-            return BackupResult(
-                device=device,
-                status=RunStatus.FAILED,
-                started_at_utc=started,
-                finished_at_utc=finished,
-                error=str(exc),
-            )
-        except CredentialStoreLocked:
-            # Release the probe so a shared tracker is not left holding it.
-            tracker.finish(ref, _OTHER)
-            raise
-
-        profile = self._profiles.get(device.profile_id)
-        try:
-            result = backup_and_persist(
-                device, profile, credentials,
-                self._db, self._config_repo,
-                state_dir=self._state_dir,
-                retries=2,
-                auth_tracker=tracker,
-            )
-        except DeviceLockedError as exc:
-            finished = _now_utc()
-            msg = f"device busy: {exc}"
+            msg = ticket.skip_message()
+            if ticket.reason is not SkipReason.CANCELLED:
+                record_failed_run(
+                    self._db, device,
+                    started_at_utc=started, finished_at_utc=finished,
+                    error=msg,
+                )
             _emit(on_progress, device, ProgressPhase.FAILED, msg)
             return BackupResult(
                 device=device,
@@ -203,11 +189,67 @@ class PersistingBackupRunner:
                 error=msg,
             )
 
-        if result.status is RunStatus.FAILED:
-            _emit(on_progress, device, ProgressPhase.FAILED, result.error or "unknown")
-        else:
-            _emit(on_progress, device, ProgressPhase.DONE)
-        return result
+        # Everything after ``begin`` is inside this ``try`` so that no exit can
+        # leave the probe held. ``backup_and_persist`` raises
+        # ``DeviceLockedError`` before ``run_backup`` is entered, so
+        # ``run_backup`` cannot release the ticket for that path; this
+        # ``finally`` does. A second release is a no-op.
+        try:
+            _emit(on_progress, device, ProgressPhase.CONNECTING)
+            try:
+                credentials = resolve_credentials(device, self._credential_provider)
+            except CredentialNotFound as exc:
+                # Missing ref: FAILED result, one FAILED run row, no retry.
+                finished = _now_utc()
+                record_failed_run(
+                    self._db, device,
+                    started_at_utc=started, finished_at_utc=finished,
+                    error=str(exc),
+                )
+                _emit(on_progress, device, ProgressPhase.FAILED, str(exc))
+                return BackupResult(
+                    device=device,
+                    status=RunStatus.FAILED,
+                    started_at_utc=started,
+                    finished_at_utc=finished,
+                    error=str(exc),
+                )
+            # CredentialStoreLocked propagates from resolve_credentials to the
+            # caller (BackupWorker catches it and emits ``locked``). No catch
+            # here — the exception means the store was never unlocked, so the
+            # runner has nothing to do but let it through. The ``finally``
+            # below releases the probe on the way out.
+
+            profile = self._profiles.get(device.profile_id)
+            try:
+                result = backup_and_persist(
+                    device, profile, credentials,
+                    self._db, self._config_repo,
+                    state_dir=self._state_dir,
+                    retries=2,
+                    auth_ticket=ticket,
+                )
+            except DeviceLockedError as exc:
+                # Busy: FAILED result, no retry, no run row (the lock was never
+                # taken, so no fetch happened). This mirrors what the CLI reports.
+                finished = _now_utc()
+                msg = f"device busy: {exc}"
+                _emit(on_progress, device, ProgressPhase.FAILED, msg)
+                return BackupResult(
+                    device=device,
+                    status=RunStatus.FAILED,
+                    started_at_utc=started,
+                    finished_at_utc=finished,
+                    error=msg,
+                )
+
+            if result.status is RunStatus.FAILED:
+                _emit(on_progress, device, ProgressPhase.FAILED, result.error or "unknown")
+            else:
+                _emit(on_progress, device, ProgressPhase.DONE)
+            return result
+        finally:
+            ticket.finish(OTHER)
 
     def run_all(
         self,
@@ -217,6 +259,16 @@ class PersistingBackupRunner:
         """Run every enabled device in parallel; return in ``device_source()``
         order. A fresh ``AuthFailureTracker`` per invocation; a second
         ``run_all`` (a second user click) gets a fresh tracker.
+
+        ``cancel_event`` is checked between devices; a device in progress is
+        allowed to finish. Disabled devices are filtered out before dispatch
+        and produce no result.
+
+        A locked store aborts the whole run with ``CredentialStoreLocked``;
+        the GUI catches it once and shows one unlock dialog. Other in-flight
+        futures complete normally; their results are discarded because the
+        run aborts. That is correct — the store was never unlocked, so
+        nothing persisted.
         """
         devices = [d for d in self._device_source() if d.enabled]
         results: list[BackupResult | None] = [None] * len(devices)
@@ -239,6 +291,7 @@ class PersistingBackupRunner:
                     auth_tracker=tracker,
                 )
             except CredentialStoreLocked:
+                # Propagate to the caller. See the docstring.
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.exception(
@@ -261,4 +314,7 @@ class PersistingBackupRunner:
             for f in futures:
                 f.result()
 
+        # Every entry is filled by construction (both the cancel branch and
+        # the run branch set results[idx]). The comprehension below is a
+        # type-checker friendly copy; it drops nothing in practice.
         return [r for r in results if r is not None]  # type: ignore[misc]

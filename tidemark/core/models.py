@@ -96,7 +96,9 @@ class Snapshot:
     size: int
     kind: str = "normal"  # "normal" | "pre_restore"
     is_redacted: bool = False
+    commit_sha: str | None = None
     id: int | None = None
+
 
 @dataclass
 class BackupRun:

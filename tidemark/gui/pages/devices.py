@@ -24,7 +24,11 @@ from tidemark.gui.models.device_model import DeviceTableModel
 from tidemark.gui.unlock import RetryOnce, Unlocker, guarded, park_worker
 from tidemark.gui.workers.backup_worker import BackupWorker
 from tidemark.store.db import Database
-from tidemark.store.repositories import DeviceRepo, RunRepo
+from tidemark.store.repositories import (
+    DeviceHasRestoreHistory,
+    DeviceRepo,
+    RunRepo,
+)
 
 
 class DevicesPage(QWidget):
@@ -150,10 +154,27 @@ class DevicesPage(QWidget):
             return
         if QMessageBox.question(
             self, "Remove device",
-            f"Remove {device.name}? Snapshots on disk are kept.",
+            f"Remove {device.name}?\n\n"
+            f"Run and snapshot rows for this device will be removed. "
+            f"Git history is kept (the snapshots are still in the repo).",
         ) != QMessageBox.StandardButton.Yes:
             return
-        DeviceRepo(self._db).delete(device.id or 0)
+        try:
+            DeviceRepo(self._db).delete(device.id or 0)
+        except DeviceHasRestoreHistory as exc:
+            # The device has restore attempts; deleting would erase the
+            # audit trail. Offer the safe alternative.
+            answer = QMessageBox.question(
+                self, "Device has restore history",
+                f"{exc}\n\nDisable {device.name} instead? It will be hidden "
+                f"from Backup all but kept in the inventory so the restore "
+                f"history stays intact.",
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                device.enabled = False
+                DeviceRepo(self._db).update(device)
+                self.refresh()
+            return
         self.refresh()
 
     # ── Backup now: guarded wiring ───────────────────────────────────────
