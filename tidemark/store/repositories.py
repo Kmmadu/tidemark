@@ -17,13 +17,14 @@ from tidemark.core.models import (
     Snapshot,
 )
 from tidemark.store.db import Database
+from tidemark.store.git_repo import is_safe_device_name
 
-_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _REF_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class InvalidDeviceNameError(ValueError):
-    """Raised when a device name fails ``^[A-Za-z0-9._-]+$``."""
+    """Raised when a device name is not a safe directory name (see
+    ``is_safe_device_name``)."""
 
 
 class InvalidDeviceFieldError(ValueError):
@@ -52,9 +53,10 @@ def _from_iso(text: str) -> datetime:
 
 
 def _validate_name(name: str) -> None:
-    if not name or not _NAME_RE.match(name):
+    if not is_safe_device_name(name):
         raise InvalidDeviceNameError(
-            f"invalid device name {name!r}; must match ^[A-Za-z0-9._-]+$"
+            f"invalid device name {name!r}; must be letters, digits, '.', '_' "
+            f"or '-', and must not start with '.'"
         )
 
 
@@ -91,9 +93,10 @@ def _validate_credential_ref(ref: str | None) -> None:
             "credential_ref is required; use 'default' if the device uses "
             "the shared default credential"
         )
-    if not _REF_RE.match(ref):
+    # fullmatch: ``$`` would let a trailing newline through.
+    if not _REF_RE.fullmatch(ref):
         raise InvalidDeviceFieldError(
-            f"invalid credential_ref {ref!r}; must match ^[A-Za-z0-9._-]+$"
+            f"invalid credential_ref {ref!r}; must match [A-Za-z0-9._-]+"
         )
 
 class DeviceRepo:
@@ -127,10 +130,19 @@ class DeviceRepo:
     def update(self, device: Device) -> None:
         if device.id is None:
             raise ValueError("cannot update a device with no id")
-        _validate_name(device.name)
-        _validate_host(device.host)
-        _validate_port(device.port)
-        _validate_credential_ref(device.credential_ref)
+        # Validate only the fields this call changes. A row written before
+        # the validators existed may hold a value that would not pass now;
+        # that must not stop the operator disabling the device or editing an
+        # unrelated field. Anything newly set is checked in full.
+        stored = self.get_by_id(device.id)
+        if stored is None or device.name != stored.name:
+            _validate_name(device.name)
+        if stored is None or device.host != stored.host:
+            _validate_host(device.host)
+        if stored is None or device.port != stored.port:
+            _validate_port(device.port)
+        if stored is None or device.credential_ref != stored.credential_ref:
+            _validate_credential_ref(device.credential_ref)
         now = _utc_iso(datetime.now(UTC))
         self._db.conn.execute(
             """
@@ -176,10 +188,17 @@ class DeviceRepo:
         raise ``DeviceHasRestoreHistory`` and the caller decides (disable,
         or resolve the attempts first).
 
-        A race between the count and the delete is possible (another
-        process inserts an attempt between the two). The raw
-        ``IntegrityError`` is caught and mapped to the same exception so the
-        caller has one failure mode to handle.
+        Resolving an attempt does NOT make the device deletable: the attempt
+        row stays as the audit record. The only way to keep the device out of
+        use is to disable it, so the messages say that and nothing else.
+
+        The count above is a courtesy for the message. The guarantee is the
+        ``devices_keep_restore_history`` trigger (migration v6), which aborts
+        the DELETE itself if an attempt exists. Without it, an attempt
+        inserted between the count and the delete would be erased by the
+        ``ON DELETE CASCADE``. The abort surfaces as ``IntegrityError``,
+        which is mapped to the same exception so callers have one failure
+        mode to handle.
         """
         row = self._db.conn.execute(
             "SELECT COUNT(*) AS c FROM restore_attempts WHERE device_id = ?",
@@ -188,9 +207,8 @@ class DeviceRepo:
         n = int(row["c"]) if row else 0
         if n > 0:
             raise DeviceHasRestoreHistory(
-                f"device {device_id} has {n} restore attempt(s); "
-                f"disable it instead, or resolve the attempts first "
-                f"(`tidemark restore resolve <id> --note '...'`)"
+                f"device {device_id} has {n} restore attempt(s) on record, so it "
+                f"cannot be deleted; disable it instead"
             )
         try:
             self._db.conn.execute(
@@ -198,8 +216,8 @@ class DeviceRepo:
             )
         except sqlite3.IntegrityError as exc:
             raise DeviceHasRestoreHistory(
-                f"device {device_id} has restore history; "
-                f"disable it instead, or resolve the attempts first"
+                f"device {device_id} has restore history, so it cannot be "
+                f"deleted; disable it instead"
             ) from exc
 
 

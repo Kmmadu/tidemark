@@ -48,9 +48,9 @@ def test_migration_v3_defaults_existing_rows(tmp_path: Path) -> None:
         (now, "a" * 64),
     )
 
-    # Migrate to the current schema version (v5 today).
+    # Migrate to the current schema version.
     version = migrate(db)
-    assert version == 5
+    assert version == _MIGRATIONS[-1][0]
 
     # The v3 default survived the later migrations.
     snap = conn.execute(

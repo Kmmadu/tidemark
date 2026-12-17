@@ -147,6 +147,26 @@ _MIGRATIONS: list[tuple[int, list[str]]] = [
             """,
         ],
     ),
+    (
+        6,
+        [
+            # 4l-1b: devices with restore history cannot be deleted. The
+            # restore_attempts FK is ON DELETE CASCADE and SQLite cannot
+            # change that without rebuilding the table, so a trigger aborts
+            # the DELETE instead. This is atomic with the delete, which a
+            # count-then-delete in Python is not: an attempt inserted by
+            # another process between the two would otherwise be erased
+            # silently, taking the audit trail with it.
+            """
+            CREATE TRIGGER devices_keep_restore_history
+            BEFORE DELETE ON devices
+            WHEN EXISTS (SELECT 1 FROM restore_attempts WHERE device_id = OLD.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'device has restore history');
+            END
+            """,
+        ],
+    ),
 ]
 
 

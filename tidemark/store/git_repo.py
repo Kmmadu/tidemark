@@ -54,10 +54,27 @@ class ConfigRepoLockError(ConfigRepoError):
     """Raised when the repo lock cannot be acquired within the timeout."""
 
 
+def is_safe_device_name(name: object) -> bool:
+    """True when ``name`` is safe to use as a directory name in the repo.
+
+    ``fullmatch`` (not ``match`` with ``$``) because ``$`` also matches before
+    a trailing newline, so ``"r1\n"`` would pass. ``.`` and ``..`` match the
+    character class but resolve to the repo root and its parent, so a write
+    for ``".."`` would land outside the config repo. A leading dot is refused
+    too: it hides the directory and collides with ``.git`` and ``.lock``.
+    """
+    return (
+        isinstance(name, str)
+        and _NAME_RE.fullmatch(name) is not None
+        and not name.startswith(".")
+    )
+
+
 def _validate_name(name: str) -> None:
-    if not name or not _NAME_RE.match(name):
+    if not is_safe_device_name(name):
         raise InvalidDeviceNameError(
-            f"invalid device name {name!r}; must match ^[A-Za-z0-9._-]+$"
+            f"invalid device name {name!r}; must be letters, digits, '.', '_' "
+            f"or '-', and must not start with '.'"
         )
 
 

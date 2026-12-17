@@ -12,7 +12,7 @@ def test_migration_v5_creates_credential_refs(tmp_path: Path) -> None:
     """A fresh DB goes all the way to v5 and has credential_refs."""
     db = Database(tmp_path / "t.db")
     version = migrate(db)
-    assert version == 5
+    assert version == _MIGRATIONS[-1][0]
     row = db.conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='credential_refs'"
     ).fetchone()
@@ -64,7 +64,7 @@ def test_migration_v4_to_v5_preserves_existing_rows(tmp_path: Path) -> None:
 
     # Migrate to v5.
     version = migrate(db)
-    assert version == 5
+    assert version == _MIGRATIONS[-1][0]
 
     # Existing rows are untouched.
     row = conn.execute(

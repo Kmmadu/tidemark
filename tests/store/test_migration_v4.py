@@ -45,7 +45,7 @@ def test_migration_v4_adds_columns(tmp_path: Path) -> None:
 
     # Migrate to the current schema version (v5 today).
     version = migrate(db)
-    assert version == 5
+    assert version == _MIGRATIONS[-1][0]
 
     # resolves_attempt_id exists and is NULL for existing rows.
     row = conn.execute(
