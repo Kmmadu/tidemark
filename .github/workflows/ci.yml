@@ -2,12 +2,23 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    # dev is where work lands before it is merged to main.
+    branches: [main, dev]
   pull_request:
+
+# Least privilege: CI only reads the repository.
+permissions:
+  contents: read
+
+# A newer push to the same branch makes an older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -18,6 +29,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+      - name: System libraries for Qt
+        # PySide6 loads these even with the offscreen platform. Without them
+        # the import fails and every GUI test skips instead of running.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 \
+            libfontconfig1 libxcb-cursor0
       - name: Install
         run: |
           python -m pip install --upgrade pip
@@ -30,14 +48,10 @@ jobs:
           # an X server. Without this, every GUI test either skips
           # (importorskip) or fails with "could not connect to display".
           QT_QPA_PLATFORM: offscreen
-        run: pytest -q -rs
+        run: pytest -q -rs --junitxml=junit.xml
       - name: GUI tests actually ran
-        # PySide6 missing, or an import error in a GUI conftest, makes every
-        # GUI test silently skip via ``pytest.importorskip("PySide6")``.
-        # The suite stays green and nothing in the GUI is protected. This
-        # step fails the job if the GUI test directory produced zero
-        # collected tests, which is the only symptom of that failure mode
-        # that is not already visible in the exit code.
-        run: |
-          python -m pytest tests/gui/ --collect-only -q | tail -1 | grep -qv "0 tests collected"
-          echo "GUI tests collected."
+        # A skipped test is a green test, so a broken Qt install would pass
+        # the step above while protecting nothing. Read the real run's report
+        # and fail if the GUI tests did not run, or any was skipped.
+        if: always()
+        run: python .github/scripts/check_gui_ran.py junit.xml
