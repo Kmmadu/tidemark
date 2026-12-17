@@ -5,11 +5,19 @@ Boots the GUI against a temporary XDG tree, seeded devices, and a fake
 backup runner that pretends every backup succeeds. Nothing under ``--demo``
 writes to real XDG dirs, touches the real credential store, or opens an
 SSH connection.
+
+``make_context`` returns a ``DemoContext`` that OWNS the temporary tree and
+the ``Paths`` pointing into it. Every page that builds a path (History opens
+a ``ConfigRepo``, the restore wizard reads snapshots from it) must get these
+paths, not ``default_paths()``, or demo mode would create and read the real
+data directory. The restore wizard is told it is a demo by an explicit flag,
+not by a marker stored on a device.
 """
 
 from __future__ import annotations
 
 import tempfile
+from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
 
@@ -20,6 +28,7 @@ from tidemark.core.profiles import ProfileRegistry
 from tidemark.core.progress import ProgressEvent
 from tidemark.store.db import Database, migrate
 from tidemark.store.git_repo import ConfigRepo
+from tidemark.store.paths import Paths
 from tidemark.store.repositories import DeviceRepo
 from tidemark.store.service import backup_and_persist
 
@@ -67,14 +76,16 @@ class DemoBackupRunner:
         return results
 
 
-def seed(db: Database, config_repo: ConfigRepo) -> None:
+def seed(db: Database, config_repo: ConfigRepo, state_dir: Path | None = None) -> None:
+    if state_dir is None:
+        state_dir = Path(db.path).parent / "state"
     profiles = ProfileRegistry()
     repo = DeviceRepo(db)
     for spec in DEMO_DEVICES:
         d = repo.add(Device(
             name=spec["name"], host=spec["host"], port=22,
             profile_id=spec["profile"], credential_ref="demo",
-            enabled=True, custom_command="DEMO",
+            enabled=True,
         ))
         profile = profiles.get(spec["profile"])
         from unittest.mock import patch
@@ -85,16 +96,43 @@ def seed(db: Database, config_repo: ConfigRepo) -> None:
             backup_and_persist(
                 d, profile, Credentials("demo", "demo"),
                 db, config_repo,
-                state_dir=Path(db.path).parent / "state",
+                state_dir=state_dir,
                 retries=0,
             )
 
 
-def make_context() -> tuple[Database, ConfigRepo, DemoBackupRunner]:
+@dataclass
+class DemoContext:
+    """Everything demo mode needs, plus the temp tree that backs it.
+
+    ``tmp`` is held here on purpose: a ``TemporaryDirectory`` deletes its
+    tree when it is garbage collected, and worker threads open their own
+    SQLite connection, so a vanished directory means an empty database.
+    Keep this object alive until the window closes, then call ``close()``.
+    """
+
+    db: Database
+    repo: ConfigRepo
+    runner: DemoBackupRunner
+    paths: Paths
+    tmp: tempfile.TemporaryDirectory
+
+    def close(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+
+def make_context() -> DemoContext:
     tmp = tempfile.TemporaryDirectory(prefix="tidemark-demo-")
     root = Path(tmp.name)
-    db = Database(root / "demo.db")
+    paths = Paths(
+        config_dir=root / "config",
+        data_dir=root / "data",
+        state_dir=root / "state",
+    )
+    paths.ensure_dirs()
+    db = Database(paths.db_path)
     migrate(db)
-    repo = ConfigRepo(root / "configs")
-    seed(db, repo)
-    return db, repo, DemoBackupRunner()
+    repo = ConfigRepo(paths.configs_git_dir)
+    seed(db, repo, paths.state_dir)
+    return DemoContext(db=db, repo=repo, runner=DemoBackupRunner(), paths=paths, tmp=tmp)

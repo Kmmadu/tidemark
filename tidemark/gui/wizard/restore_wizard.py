@@ -362,9 +362,14 @@ class RestoreWizard(QWizard):
         *,
         provider: CredentialProvider | None = None,
         unlocker: Unlocker | None = None,
+        demo: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
+        # Explicit flag from the app: demo mode computes the plan but never
+        # sends anything. Not inferred from device data, so no stored value
+        # can switch a real restore off (or on).
+        self._demo = demo
         self._db = db
         self._paths = paths
         self._device = device
@@ -473,7 +478,7 @@ class RestoreWizard(QWizard):
                 "No changes needed. Nothing was sent to the device.")
             return
 
-        if getattr(plan.device, "custom_command", None) == "DEMO":
+        if self._demo:
             self._result_label.setText(
                 "Demo mode: the restore plan was computed but no SSH was sent.")
             return

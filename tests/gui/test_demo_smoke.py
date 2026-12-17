@@ -12,11 +12,10 @@ def test_demo_boots(qapp, monkeypatch: pytest.MonkeyPatch) -> None:
     from tidemark.gui import demo as demo_mod
     from tidemark.gui.main_window import MainWindow
 
-    db, repo, runner = demo_mod.make_context()
-    from tidemark.store.paths import default_paths
-    paths = default_paths()
-    w = MainWindow(db, paths, runner, demo=True)
+    ctx = demo_mod.make_context()
+    w = MainWindow(ctx.db, ctx.paths, ctx.runner, demo=True)
     assert w.windowTitle().startswith("Tidemark [demo]")
     for row in range(4):
         w._sidebar.setCurrentRow(row)
         assert w._stack.currentIndex() == row
+    ctx.close()

@@ -148,10 +148,13 @@ def main(argv: list[str] | None = None) -> int:
 
     demo = "--demo" in argv
 
+    demo_ctx = None
     if demo:
         from tidemark.gui import demo as demo_mod
-        db, _repo, runner = demo_mod.make_context()
-        paths = default_paths()
+        demo_ctx = demo_mod.make_context()
+        db, runner = demo_ctx.db, demo_ctx.runner
+        # The demo's own temp tree, never the real XDG dirs.
+        paths = demo_ctx.paths
         provider = None  # unused in demo mode
         tester = runner
         store = None
@@ -181,7 +184,11 @@ def main(argv: list[str] | None = None) -> int:
         store=store, demo=demo,
     )
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        if demo_ctx is not None:
+            demo_ctx.close()
 
 
 if __name__ == "__main__":

@@ -71,7 +71,7 @@ class MainWindow(QMainWindow):
         )
         self._history = HistoryPage(
             db, paths, runner, provider=provider,
-            unlocker=self.ensure_unlocked,
+            unlocker=self.ensure_unlocked, demo=demo,
         )
         self._settings = SettingsPage(
             db, paths, store=store, unlocker=self.ensure_unlocked,

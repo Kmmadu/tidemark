@@ -40,6 +40,7 @@ class HistoryPage(QWidget):
         *,
         provider: CredentialProvider | None = None,
         unlocker: Unlocker | None = None,
+        demo: bool = False,
     ) -> None:
         super().__init__()
         self._db = db
@@ -47,6 +48,7 @@ class HistoryPage(QWidget):
         self._runner = runner
         self._provider = provider
         self._unlocker = unlocker
+        self._demo = demo
         self._config_repo = ConfigRepo(paths.configs_git_dir)
 
         title = QLabel("History")
@@ -206,7 +208,8 @@ class HistoryPage(QWidget):
             return
         wizard = RestoreWizard(
             self._db, self._paths, device, self._runner,
-            provider=self._provider, unlocker=self._unlocker, parent=self,
+            provider=self._provider, unlocker=self._unlocker,
+            demo=self._demo, parent=self,
         )
         wizard.exec()
         self.refresh()
