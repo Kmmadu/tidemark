@@ -1,10 +1,10 @@
-# "Custom" profile — you type the config command yourself.
+# "Custom" profile — DISABLED in v0.1.
 #
-# Because this profile's fetch command is a placeholder, M1c's `device add`
-# will reject devices that reference `custom` without `--custom-command`.
-#
-# The M1 driver reads the command from the device (not the profile) when
-# profile_id == "custom". Add the actual command to the device row.
+# It used to run a command typed per device. That ran unvalidated input on
+# the device, so v0.1 refuses it: `DISABLED_PROFILES` in core/profiles.py is
+# checked by the driver, the engine, the store, the CLI and the GUI. The file
+# stays so devices saved earlier still resolve to a profile and can be edited,
+# disabled or removed. Do not remove it without a migration for those rows.
 id: custom
 display_name: Custom (user-supplied command)
 netmiko_device_type: generic

@@ -21,6 +21,19 @@ from tidemark.core.models import RestoreMode, VendorProfile
 
 logger = logging.getLogger(__name__)
 
+# Profiles that are shipped but cannot be used in v0.1. ``custom`` would run a
+# command typed by the user on the device with no validation (``reload`` is as
+# easy to type as ``show run``). The file stays so existing rows still resolve
+# to a profile and can be edited, disabled or removed; nothing will use it to
+# contact a device. One definition: the driver, the engine, the store and the
+# CLI/GUI all read this set.
+DISABLED_PROFILES: frozenset[str] = frozenset({"custom"})
+
+DISABLED_PROFILE_MESSAGE = (
+    "the 'custom' profile is disabled in v0.1 because it would run a "
+    "user-typed command on the device with no validation; use a vendor profile"
+)
+
 
 class ProfileError(ValueError):
     """Raised when a profile YAML is missing fields or malformed."""
@@ -127,6 +140,10 @@ class ProfileRegistry:
     def ids(self) -> list[str]:
         """Return all loaded profile ids, sorted."""
         return sorted(self._by_id)
+
+    def selectable_ids(self) -> list[str]:
+        """Profile ids a user may pick: ``ids()`` minus ``DISABLED_PROFILES``."""
+        return [i for i in self.ids() if i not in DISABLED_PROFILES]
 
     def all(self) -> Iterable[VendorProfile]:
         """Iterate over all loaded profiles, sorted by id."""

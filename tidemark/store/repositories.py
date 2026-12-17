@@ -16,6 +16,7 @@ from tidemark.core.models import (
     RunStatus,
     Snapshot,
 )
+from tidemark.core.profiles import DISABLED_PROFILE_MESSAGE, DISABLED_PROFILES
 from tidemark.store.db import Database
 from tidemark.store.git_repo import is_safe_device_name
 
@@ -99,6 +100,22 @@ def _validate_credential_ref(ref: str | None) -> None:
             f"invalid credential_ref {ref!r}; must match [A-Za-z0-9._-]+"
         )
 
+def _validate_profile_id(profile_id: str) -> None:
+    """Refuse a profile that is disabled in this release (see
+    ``DISABLED_PROFILES``). Whether the id exists is checked where it is used."""
+    if profile_id in DISABLED_PROFILES:
+        raise InvalidDeviceFieldError(DISABLED_PROFILE_MESSAGE)
+
+
+def _validate_custom_command(command: str | None) -> None:
+    """Custom commands are disabled in v0.1: nothing may store a new one."""
+    if command:
+        raise InvalidDeviceFieldError(
+            "custom commands are disabled in v0.1; the device would run "
+            "an unvalidated command"
+        )
+
+
 class DeviceRepo:
     """CRUD for the ``devices`` table."""
 
@@ -110,6 +127,8 @@ class DeviceRepo:
         _validate_host(device.host)
         _validate_port(device.port)
         _validate_credential_ref(device.credential_ref)
+        _validate_profile_id(device.profile_id)
+        _validate_custom_command(device.custom_command)
         now = _utc_iso(datetime.now(UTC))
         cur = self._db.conn.execute(
             """
@@ -143,6 +162,13 @@ class DeviceRepo:
             _validate_port(device.port)
         if stored is None or device.credential_ref != stored.credential_ref:
             _validate_credential_ref(device.credential_ref)
+        # A legacy row may already hold a disabled profile or a stored
+        # command. Those stay editable (and can be disabled or removed); only
+        # setting one is refused.
+        if stored is None or device.profile_id != stored.profile_id:
+            _validate_profile_id(device.profile_id)
+        if stored is None or device.custom_command != stored.custom_command:
+            _validate_custom_command(device.custom_command)
         now = _utc_iso(datetime.now(UTC))
         self._db.conn.execute(
             """

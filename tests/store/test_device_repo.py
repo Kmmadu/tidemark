@@ -342,6 +342,67 @@ def test_trigger_exists_after_upgrade_from_v5(tmp_path: Path) -> None:
     db.close()
 
 
+# ── The custom profile and custom commands are disabled (3b) ──────────────
+
+def test_add_rejects_the_custom_profile(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    with pytest.raises(InvalidDeviceFieldError, match="disabled in v0.1"):
+        DeviceRepo(db).add(_device(profile_id="custom"))
+    assert DeviceRepo(db).list() == []
+    db.close()
+
+
+def test_add_rejects_a_custom_command_on_any_profile(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    d = _device()
+    d.custom_command = "reload"
+    with pytest.raises(InvalidDeviceFieldError, match="custom commands are disabled"):
+        DeviceRepo(db).add(d)
+    db.close()
+
+
+def _insert_legacy_custom(db: Database) -> int:
+    now = datetime.now(UTC).isoformat()
+    cur = db.conn.execute(
+        "INSERT INTO devices (name, host, port, profile_id, credential_ref,"
+        " custom_command, created_at, updated_at)"
+        " VALUES ('old', '10.0.0.1', 22, 'custom', 'default', 'show run', ?, ?)",
+        (now, now),
+    )
+    return int(cur.lastrowid)
+
+
+def test_a_legacy_custom_device_can_still_be_disabled_and_removed(tmp_path: Path) -> None:
+    """Rows saved before 3b keep their profile and command. They must not be
+    stuck: the operator can disable or remove them; nothing can run them."""
+    db = _db(tmp_path)
+    repo = DeviceRepo(db)
+    dev_id = _insert_legacy_custom(db)
+    d = repo.get_by_id(dev_id)
+    assert d is not None and d.profile_id == "custom"
+    d.enabled = False
+    repo.update(d)  # unchanged profile and command: not re-validated
+    again = repo.get_by_id(dev_id)
+    assert again is not None and again.enabled is False
+    repo.delete(dev_id)
+    assert repo.get_by_id(dev_id) is None
+    db.close()
+
+
+def test_update_cannot_move_a_device_onto_custom_or_set_a_command(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    repo = DeviceRepo(db)
+    d = repo.add(_device())
+    d.profile_id = "custom"
+    with pytest.raises(InvalidDeviceFieldError, match="disabled in v0.1"):
+        repo.update(d)
+    d.profile_id = "cisco_ios"
+    d.custom_command = "reload"
+    with pytest.raises(InvalidDeviceFieldError, match="custom commands are disabled"):
+        repo.update(d)
+    db.close()
+
+
 # ── Snapshot.commit_sha round-trip ────────────────────────────────────────
 
 def test_snapshot_commit_sha_round_trip(tmp_path: Path) -> None:

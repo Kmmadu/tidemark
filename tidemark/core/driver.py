@@ -7,8 +7,10 @@ The driver reads ``netmiko_device_type``, ``pre_commands`` and
 ``fetch_commands`` from a ``VendorProfile`` and does not contain any
 vendor-specific logic. Adding a vendor is a YAML file, not a Python class.
 
-For the ``custom`` profile, ``device.custom_command`` (when set) overrides
-``profile.fetch_commands``. This is the universal-vendor escape hatch.
+The ``custom`` profile (a per-device, user-typed fetch command) is disabled
+in v0.1: ``Driver`` refuses to be built for it, so no connection is ever
+opened. ``device.custom_command`` is therefore never read. The column stays in
+the schema (migrations are forward-only).
 
 ``fetch()`` is the backup-path fetch. ``fetch_live()`` is for the plan/apply
 path where the current state on the device must be read directly. They are
@@ -45,6 +47,7 @@ from netmiko.exceptions import (
 
 from tidemark.core.credentials import Credentials
 from tidemark.core.models import Device, VendorProfile
+from tidemark.core.profiles import DISABLED_PROFILE_MESSAGE, DISABLED_PROFILES
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +83,11 @@ class Driver:
         *,
         connect_timeout: int = 20,
     ) -> None:
+        # Second guard: run_backup refuses first and returns a FAILED result,
+        # so this should be unreachable. If a new caller skips run_backup it
+        # still cannot open a connection with an unvalidated command.
+        if profile.id in DISABLED_PROFILES:
+            raise DriverError(DISABLED_PROFILE_MESSAGE)
         self._device = device
         self._profile = profile
         self._credentials = credentials
@@ -116,16 +124,9 @@ class Driver:
             raise DriverError(f"unexpected connection error: {exc}") from exc
 
     def _fetch_commands(self) -> list[str]:
-        """Return the commands to run on the device.
-
-        For the ``custom`` profile with a per-device override, that override
-        wins. Otherwise the profile's ``fetch_commands`` are used unchanged.
-        """
-        if (
-            self._profile.id == "custom"
-            and self._device.custom_command
-        ):
-            return [self._device.custom_command]
+        """Return the commands to run on the device: the profile's own
+        ``fetch_commands``, unchanged. Nothing on the device row can add to
+        or replace them."""
         return list(self._profile.fetch_commands)
 
     def _fetch_with(self, conn: ConnectHandler) -> FetchResult:

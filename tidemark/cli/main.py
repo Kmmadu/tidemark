@@ -246,13 +246,12 @@ def cmd_device_add(args: argparse.Namespace) -> int:
         try:
             profiles.get(profile_id)
         except KeyError:
-            _warn(f"unknown profile {profile_id!r}; known: {profiles.ids()}")
+            _warn(f"unknown profile {profile_id!r}; known: {profiles.selectable_ids()}")
             return 1
         device = Device(
             name=args.name, host=host, port=int(args.port),
             profile_id=profile_id, credential_ref=args.credential_ref,
             group=args.group, enabled=not args.disabled,
-            custom_command=args.custom_command,
         )
         try:
             repo.add(device)
@@ -286,7 +285,7 @@ def cmd_device_list(_args: argparse.Namespace) -> int:
         ctx.close()
 
 def cmd_device_edit(args: argparse.Namespace) -> int:
-    """Edit a device's host, port, profile, group, credential_ref or command.
+    """Edit a device's host, port, profile, group or credential_ref.
 
     Only fields whose flag is supplied are changed; the rest are copied from
     the on-disk row. This makes `tidemark device edit chr-lab --host 10.0.0.5`
@@ -312,7 +311,8 @@ def cmd_device_edit(args: argparse.Namespace) -> int:
                 profiles.get(args.profile)
             except KeyError:
                 _warn(
-                    f"unknown profile {args.profile!r}; known: {profiles.ids()}"
+                    f"unknown profile {args.profile!r}; "
+                    f"known: {profiles.selectable_ids()}"
                 )
                 return 1
             device.profile_id = args.profile
@@ -320,8 +320,6 @@ def cmd_device_edit(args: argparse.Namespace) -> int:
             device.group = args.group or None
         if args.credential_ref is not None:
             device.credential_ref = args.credential_ref
-        if args.custom_command is not None:
-            device.custom_command = args.custom_command or None
         try:
             repo.update(device)
         except (InvalidDeviceNameError, InvalidDeviceFieldError) as exc:
@@ -1216,7 +1214,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--profile")
     p_add.add_argument("--group")
     p_add.add_argument("--credential-ref", default="default")
-    p_add.add_argument("--custom-command")
     p_add.add_argument("--disabled", action="store_true")
     p_add.set_defaults(func=cmd_device_add)
     dev_sub.add_parser("list", help="List devices.").set_defaults(func=cmd_device_list)
@@ -1228,7 +1225,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_edit.add_argument("--profile")
     p_edit.add_argument("--group")
     p_edit.add_argument("--credential-ref")
-    p_edit.add_argument("--custom-command")
     p_edit.set_defaults(func=cmd_device_edit)
 
     p_rm = dev_sub.add_parser(

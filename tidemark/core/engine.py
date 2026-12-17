@@ -32,6 +32,11 @@ M3.1-4g:
   which is the same algorithm ``normalise`` uses over its own text — so a
   secret-free config produces the same hash with or without a redactor.
 
+M3.1-3b:
+- The ``custom`` profile is disabled for v0.1 (``DISABLED_PROFILES``).
+  ``run_backup`` returns FAILED before constructing the ``Driver``, so the
+  device is never contacted and no user-typed command can reach it.
+
 M3.1-4g-2:
 - Fail closed. When ``redactor`` is supplied and the device's profile is not
   in ``REDACTION_COVERED_PROFILES``, ``run_backup`` returns FAILED before
@@ -116,7 +121,7 @@ from tidemark.core.models import (
     VendorProfile,
 )
 from tidemark.core.normalise import normalise
-from tidemark.core.profiles import ProfileRegistry
+from tidemark.core.profiles import DISABLED_PROFILE_MESSAGE, DISABLED_PROFILES, ProfileRegistry
 from tidemark.core.progress import ProgressEvent, ProgressPhase
 from tidemark.core.redact import (
     REDACTED_MARKER,
@@ -393,6 +398,24 @@ def run_backup(
     tracker_outcome: str | None = None
 
     try:
+        # Disabled profiles first: nothing about them is safe to attempt.
+        # Same shape as the redaction refusal below: no Driver, no connection,
+        # ticket released with OTHER by the `finally`.
+        if profile.id in DISABLED_PROFILES:
+            logger.warning(
+                "backup refused for %s: %s", device.display_name(),
+                DISABLED_PROFILE_MESSAGE,
+            )
+            tracker_outcome = OTHER
+            _emit(on_progress, device, ProgressPhase.FAILED, DISABLED_PROFILE_MESSAGE)
+            return BackupResult(
+                device=device,
+                status=RunStatus.FAILED,
+                started_at_utc=started,
+                finished_at_utc=_now_utc(),
+                error=DISABLED_PROFILE_MESSAGE,
+            )
+
         # Fail closed: no redactor means raw backup (store_raw=true), which
         # is always allowed. A redactor means store_raw=false, which requires
         # the profile to be in the covered set. Checked here, before the

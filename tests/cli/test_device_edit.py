@@ -173,3 +173,46 @@ def test_device_edit_rejects_empty_credential_ref(tmp_xdg: Path) -> None:
     _seed(tmp_xdg)
     assert main(["device", "edit", "r1", "--credential-ref", ""]) == 1
     assert _get().credential_ref == "default"
+
+
+# ── custom profile / custom command are disabled (3b) ─────────────────────
+
+def test_cli_no_longer_offers_custom_command_flags(tmp_xdg: Path) -> None:
+    _seed(tmp_xdg)
+    for argv in (
+        ["device", "add", "x", "--host", "10.0.0.9", "--profile", "cisco_ios",
+         "--custom-command", "reload"],
+        ["device", "edit", "r1", "--custom-command", "reload"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 2  # argparse: unrecognised argument
+
+
+def test_cli_add_with_custom_profile_is_refused(
+    tmp_xdg: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _seed(tmp_xdg)
+    rc = main(["device", "add", "x", "--host", "10.0.0.9", "--profile", "custom"])
+    assert rc == 1
+    assert "disabled in v0.1" in capsys.readouterr().err
+    db = Database(default_paths().db_path)
+    try:
+        assert DeviceRepo(db).get_by_name("x") is None
+    finally:
+        db.close()
+
+
+def test_cli_edit_to_custom_profile_is_refused(tmp_xdg: Path) -> None:
+    _seed(tmp_xdg)
+    assert main(["device", "edit", "r1", "--profile", "custom"]) == 1
+    assert _get().profile_id == "cisco_ios"
+
+
+def test_cli_unknown_profile_message_does_not_list_custom(
+    tmp_xdg: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _seed(tmp_xdg)
+    assert main(["device", "add", "y", "--host", "10.0.0.8", "--profile", "nope"]) == 1
+    err = capsys.readouterr().err
+    assert "cisco_ios" in err and "'custom'" not in err

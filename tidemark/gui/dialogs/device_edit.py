@@ -37,15 +37,18 @@ class DeviceEditDialog(QDialog):
         self._port.setValue(device.port if device else 22)
         self._profile = QComboBox()
         profiles = ProfileRegistry(user_profiles_dir=default_paths().user_profiles_dir)
-        for pid in profiles.ids():
+        for pid in profiles.selectable_ids():
             self._profile.addItem(pid)
+        # A device saved before a profile was disabled keeps it, so editing
+        # (or disabling) the device cannot silently switch its profile to
+        # whatever happens to be first in the list. It cannot be chosen again.
+        if device and self._profile.findText(device.profile_id) < 0:
+            self._profile.addItem(device.profile_id)
         if device:
             idx = self._profile.findText(device.profile_id)
             if idx >= 0:
                 self._profile.setCurrentIndex(idx)
         self._group = QLineEdit(device.group if device and device.group else "")
-        self._custom = QLineEdit(
-            device.custom_command if device and device.custom_command else "")
         self._enabled = QCheckBox("Enabled")
         self._enabled.setChecked(device.enabled if device else True)
 
@@ -55,7 +58,6 @@ class DeviceEditDialog(QDialog):
         form.addRow("Port:", self._port)
         form.addRow("Profile:", self._profile)
         form.addRow("Group:", self._group)
-        form.addRow("Custom command (profile 'custom'):", self._custom)
         form.addRow(self._enabled)
 
         buttons = QDialogButtonBox(
@@ -82,7 +84,6 @@ class DeviceEditDialog(QDialog):
                     credential_ref="default",
                     group=self._group.text().strip() or None,
                     enabled=self._enabled.isChecked(),
-                    custom_command=self._custom.text().strip() or None,
                 ))
             else:
                 self._device.name = name
@@ -91,7 +92,6 @@ class DeviceEditDialog(QDialog):
                 self._device.profile_id = self._profile.currentText()
                 self._device.group = self._group.text().strip() or None
                 self._device.enabled = self._enabled.isChecked()
-                self._device.custom_command = self._custom.text().strip() or None
                 repo.update(self._device)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Error", str(exc))

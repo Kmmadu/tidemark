@@ -29,7 +29,7 @@ from tidemark.core import driver as driver_mod
 from tidemark.core.credentials import Credentials
 from tidemark.core.engine import run_backup
 from tidemark.core.models import Device, RunStatus
-from tidemark.core.profiles import ProfileRegistry
+from tidemark.core.profiles import DISABLED_PROFILES, ProfileRegistry
 from tidemark.core.redact import REDACTION_COVERED_PROFILES, redact_text
 
 
@@ -68,9 +68,11 @@ def test_uncovered_profiles_fail_closed_without_connect() -> None:
     """Every built-in profile not in REDACTION_COVERED_PROFILES returns
     FAILED before any fetch, and ConnectHandler is never called."""
     registry = ProfileRegistry()
+    # Disabled profiles (custom) are refused by an earlier guard, with a
+    # different message; tests/core/test_driver_custom_command.py covers it.
     uncovered = [
         pid for pid in _builtin_profile_ids()
-        if pid not in REDACTION_COVERED_PROFILES
+        if pid not in REDACTION_COVERED_PROFILES and pid not in DISABLED_PROFILES
     ]
     assert uncovered, (
         "This test is meaningless if every built-in profile is covered. "
