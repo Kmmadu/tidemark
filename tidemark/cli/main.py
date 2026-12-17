@@ -348,10 +348,15 @@ def cmd_device_remove(args: argparse.Namespace) -> int:
             _warn(f"device {args.name!r} not found")
             return 1
         if not args.yes:
-            answer = input(
-                f"Remove device {device.name!r}? Run rows and snapshot rows "
-                f"will be removed; git history is kept. [y/N]: "
-            ).strip().lower()
+            try:
+                answer = input(
+                    f"Remove device {device.name!r}? Run rows and snapshot rows "
+                    f"will be removed; git history is kept. [y/N]: "
+                ).strip().lower()
+            except EOFError:
+                # No terminal (cron, a pipe, CI). Never guess a yes.
+                _warn("no terminal to confirm on; pass --yes to remove without asking")
+                return 1
             if answer != "y":
                 print("cancelled")
                 return 1
@@ -359,6 +364,7 @@ def cmd_device_remove(args: argparse.Namespace) -> int:
             repo.delete(device.id or 0)
         except DeviceHasRestoreHistory as exc:
             _warn(str(exc))
+            _warn(f"to stop using it: tidemark device disable {device.name}")
             return 1
         print(f"removed device {device.name!r}")
         return 0

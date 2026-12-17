@@ -8,15 +8,17 @@ error message points at the YAML file, not the DB layer.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import yaml
 
 from tidemark.core.models import Device
-from tidemark.store.repositories import DeviceRepo
-
-_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+from tidemark.store.git_repo import is_safe_device_name
+from tidemark.store.repositories import (
+    DeviceRepo,
+    InvalidDeviceFieldError,
+    InvalidDeviceNameError,
+)
 
 _DEVICE_TYPE_TO_PROFILE: dict[str, str] = {
     "cisco_ios": "cisco_ios",
@@ -65,24 +67,38 @@ def import_legacy_yaml(path: Path, device_repo: DeviceRepo) -> list[Device]:
             )
 
         name = str(entry.get("name") or host)
-        if not _NAME_RE.match(name):
+        # Same rule as DeviceRepo and ConfigRepo: the name becomes a git
+        # directory, so "..", a leading dot and a trailing newline are out.
+        if not is_safe_device_name(name):
             raise ImportError_(
-                f"{path}: invalid device name {name!r}; "
-                f"must match ^[A-Za-z0-9._-]+$"
+                f"{path}: invalid device name {name!r}; use letters, digits, "
+                f"'.', '_' or '-', and do not start with '.'"
             )
         if device_repo.get_by_name(name) is not None:
             continue
 
+        try:
+            port = int(entry.get("port", 22))
+        except (TypeError, ValueError) as exc:
+            raise ImportError_(
+                f"{path}: device {name!r} has an invalid port "
+                f"{entry.get('port')!r}"
+            ) from exc
+
         device = Device(
             name=name,
             host=str(host),
-            port=int(entry.get("port", 22)),
+            port=port,
             profile_id=profile_id,
             credential_ref="default",
             group=None,
             enabled=True,
             custom_command=None,
         )
-        imported.append(device_repo.add(device))
+        try:
+            imported.append(device_repo.add(device))
+        except (InvalidDeviceNameError, InvalidDeviceFieldError) as exc:
+            # Callers catch ImportError_ only; point at the file, not the DB.
+            raise ImportError_(f"{path}: device {name!r}: {exc}") from exc
 
     return imported

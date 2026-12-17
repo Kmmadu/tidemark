@@ -12,7 +12,10 @@ try/except and its user-facing text.
 
 from __future__ import annotations
 
+import builtins
 from pathlib import Path
+
+import pytest
 
 from tidemark.cli.main import main
 from tidemark.core.models import Device
@@ -117,3 +120,56 @@ def test_device_disable_and_enable(tmp_xdg: Path) -> None:
     assert _get().enabled is False
     assert main(["device", "enable", "r1"]) == 0
     assert _get().enabled is True
+
+
+# ── remove: the hint and the no-terminal case ─────────────────────────────
+
+def test_device_remove_refusal_prints_the_disable_command(
+    tmp_xdg: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _seed(tmp_xdg)
+    db = Database(default_paths().db_path)
+    try:
+        d = DeviceRepo(db).get_by_name("r1")
+        assert d is not None and d.id is not None
+        RestoreAttemptsRepo(db).begin(d.id, None, "operator", "plan-hash")
+    finally:
+        db.close()
+    assert main(["device", "remove", "r1", "--yes"]) == 1
+    err = capsys.readouterr().err
+    assert "disable it instead" in err
+    assert "tidemark device disable r1" in err
+    assert _get().name == "r1"
+
+
+def test_device_remove_without_terminal_or_yes_is_refused(
+    tmp_xdg: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``input()`` raises EOFError with no stdin. That must be a clean
+    refusal, not a traceback, and it must never count as a yes."""
+    _seed(tmp_xdg)
+
+    def _no_stdin(_prompt: str = "") -> str:
+        raise EOFError
+
+    monkeypatch.setattr(builtins, "input", _no_stdin)
+    assert main(["device", "remove", "r1"]) == 1
+    assert "--yes" in capsys.readouterr().err
+    assert _get().name == "r1"
+
+
+def test_device_remove_declined_keeps_device(
+    tmp_xdg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(tmp_xdg)
+    monkeypatch.setattr(builtins, "input", lambda _p="": "n")
+    assert main(["device", "remove", "r1"]) == 1
+    assert _get().name == "r1"
+
+
+def test_device_edit_rejects_empty_credential_ref(tmp_xdg: Path) -> None:
+    _seed(tmp_xdg)
+    assert main(["device", "edit", "r1", "--credential-ref", ""]) == 1
+    assert _get().credential_ref == "default"
