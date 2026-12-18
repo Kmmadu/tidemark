@@ -1,65 +1,114 @@
-![AutoConfigBackup Dashboard](https://raw.githubusercontent.com/Kmmadu/AutoConfigBackup/main/In_progress.png)
-
 # Tidemark
 
-A Linux desktop app that backs up, compares and safely restores network device configurations over SSH.
+[![CI](https://github.com/Kmmadu/tidemark/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Kmmadu/tidemark/actions/workflows/ci.yml)
 
-Tidemark keeps a permanent record of every configuration your devices have had, shows exactly what changed between any two points, and lets you roll back with guard rails.
+A Linux desktop app and command-line tool that backs up network device configurations over SSH, shows exactly what changed between any two backups, and restores an earlier one with guard rails.
 
-## Status
+Everything runs on your machine. There is no server, no account and no cloud service.
 
-Early development. Tidemark is being rebuilt from its web-based predecessor (AutoConfigBackup, a Flask dashboard) into a native Linux application. The old Flask version remains in the git history.
+## What it does today (v0.1)
 
-See the roadmap below for what is done and what is next.
+- **Back up** devices on demand, one or all, from the GUI or the CLI.
+- **Keep history.** Every change is stored as a snapshot in a local git repository. A backup that finds no change adds no new snapshot.
+- **Diff** any two snapshots. Volatile lines such as timestamps are normalised away so diffs show real changes.
+- **Restore** an earlier snapshot to a **Cisco IOS** device: a plan you can read first, risk warnings, a typed confirmation, a pre-restore snapshot, verification, and `write memory` only after verification passes.
+- **Protect your accounts.** After two rejected logins on a credential, Tidemark stops trying it on the other devices that share it, so a wrong password cannot lock out a fleet.
+- **Keep secrets out of storage if you ask.** With `store_raw` off (Settings page), secrets are replaced by a marker before anything is hashed or written (Cisco IOS and MikroTik RouterOS only; see Limits).
 
-## What it will do
+## What it does not do yet
 
-- Back up device configs over SSH on a schedule or on demand
-- Store every change as a versioned snapshot in a local git repository
-- Show clean diffs between any two snapshots, ignoring noise such as timestamps
-- Restore a saved config with a preview, risk warnings, a pre-restore snapshot and a typed confirmation
-- Alert on failed backups and unexpected changes (desktop, email, Slack, Telegram)
-- Run without a server: everything stays on your machine
+- No scheduler or background daemon. Backups run when you start them.
+- No alerts (email, Slack, desktop).
+- Restore works for **Cisco IOS only**. Other vendors can be backed up and diffed but not restored.
+- Redaction covers Cisco IOS and MikroTik RouterOS only. For the other vendors, Tidemark **refuses to back up** when `store_raw` is off, rather than store secrets it cannot hide.
+- The `custom` profile (a user-typed fetch command) is disabled.
+- Linux only.
+
+## Install
+
+Python 3.11 or newer. From a clone:
+
+```
+git clone https://github.com/Kmmadu/tidemark.git
+cd tidemark
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e '.[gui]'
+```
+
+Leave out `[gui]` for the command line only. On some systems Qt needs `libxcb-cursor0` (Debian and Ubuntu: `sudo apt install libxcb-cursor0`).
+
+Try the interface with no devices:
+
+```
+tidemark-gui --demo
+```
+
+Demo mode uses a throwaway folder and fake devices. It never touches your real data and never opens an SSH connection.
+
+## Quick start (command line)
+
+```
+tidemark init
+tidemark credentials set default            # asks for a username and password
+tidemark device add lab-r1 --host 192.0.2.10 --profile cisco_ios
+tidemark backup --device lab-r1
+tidemark history --device lab-r1
+tidemark diff lab-r1 --from 1 --to 2
+```
+
+The full command reference is in [docs/cli.md](docs/cli.md). Restore is deliberately two steps and is off until you enable it:
+
+```
+tidemark restore-plan lab-r1 --snapshot 1
+ALLOW_RESTORE=true tidemark restore-apply lab-r1 --snapshot 1 \
+    --plan-hash <hash> --confirm lab-r1@1
+```
+
+Always try restore on a lab device first.
+
+## Where your data lives
+
+| What | Where |
+|---|---|
+| Inventory, run history, audit trail | `~/.local/share/tidemark/tidemark.db` |
+| Config snapshots (a git repository) | `~/.local/share/tidemark/configs/` |
+| Credentials | your system keyring, or an encrypted file in `~/.config/tidemark/` |
+
+Saved configurations can contain secrets unless `store_raw` is off. Treat the data folder as sensitive.
+
+## Safety model
+
+How restore, the login-lockout breaker and redaction work, and what they do not cover, is in [docs/safety-model.md](docs/safety-model.md). How the code is organised is in [docs/architecture.md](docs/architecture.md).
 
 ## Supported devices
 
-Vendors are defined by small YAML profiles, so adding a vendor does not need code changes. Any device reachable over SSH can be added with a custom profile.
+| Profile | Backup and diff | Restore | Redaction |
+|---|---|---|---|
+| `cisco_ios` | yes | yes | yes |
+| `mikrotik_routeros` | yes | no | yes |
+| `cisco_nxos`, `cisco_asa`, `arista_eos`, `juniper_junos`, `fortinet`, `huawei`, `ubiquiti_edgeswitch`, `linux_generic` | profile included, not exercised on real hardware | no | no |
 
-- Tested: MikroTik RouterOS, Cisco IOS
-- Included, community and untested: Cisco NX-OS and ASA, Juniper, Arista, Huawei, Fortinet, Ubiquiti
-- Anything else: custom profile with your own config command
+Vendors are small YAML files in `tidemark/profiles/`. "Tested" here means automated tests with a faked device run on every push. A MikroTik CHR integration test exists and is run by hand (`tests/test_integration_chr.py`). Restore has not been run against physical Cisco hardware.
 
-Fetching, diffing and versioning work for every profile. Restore is enabled per profile and starts with Cisco IOS.
+## Development
 
-## How it is built
+```
+pip install -e '.[dev,gui]'
+ruff check tidemark tests
+QT_QPA_PLATFORM=offscreen pytest
+```
 
-- Python 3.11+, Netmiko for SSH, SQLite for inventory and history
-- PySide6 (Qt) desktop interface
-- Headless core, so the GUI, CLI and scheduler daemon share the same engine
-- Credentials stored in the system keyring
-- Data kept in standard XDG folders
+CI runs the suite on Python 3.11, 3.12 and 3.13, fails if the GUI tests were skipped instead of run, and builds the wheel to check that the vendor profiles are in it.
 
-## Roadmap
+## History
 
-- [ ] M0: Clean up, secure and add tests to the existing code
-- [ ] M1: Core engine, vendor profiles and storage
-- [ ] M2: Credentials and safe restore
-- [ ] M3: Scheduler daemon and CLI
-- [ ] M4: Desktop GUI
-- [ ] M5: Alerts and notifications
-- [ ] M6: Packaging (AppImage, .deb) and first release
-
-## Security notes
-
-- Never commit credentials. Tidemark keeps them in the system keyring, not in project files.
-- Saved configs can contain secrets. Treat the data folder as sensitive.
-- Diffs shown in the app and sent in alerts are redacted.
-- Always test restore on a lab device first.
+Tidemark replaces AutoConfigBackup, an earlier Flask web dashboard. That code is kept, frozen, in [legacy/](legacy/).
 
 ## Author
 
-Kingsley Mmadubugwu, network engineer.
+Kingsley Mmadubugwu, network engineer, Lagos.
 
-## License
+## Licence
 
-To be added.
+MIT. See [LICENSE](LICENSE).
