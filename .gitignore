@@ -14,7 +14,7 @@ ENV/
 .env.local
 .env.*.local
 
-# Backup files (these are large and device-specific)
+# Device config backups (large, device-specific, may hold secrets)
 backups/*.cfg
 backups/
 !backups/.gitkeep
@@ -59,3 +59,12 @@ In_progress.png
 __pycache__/
 *.pyc
 *.egg-info/
+
+# Packaging and tooling
+*.egg-info/
+build/
+dist/
+.ruff_cache/
+.mypy_cache/
+junit.xml
+.venv/

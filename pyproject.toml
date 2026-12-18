@@ -7,28 +7,48 @@ name = "tidemark"
 version = "0.1.0"
 description = "Back up, compare and safely restore network device configurations over SSH."
 requires-python = ">=3.11"
-dynamic = ["dependencies"]
+license = { text = "MIT" }
+readme = "README.md"
+authors = [{ name = "Kingsley Mmadubugwu" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: System :: Networking",
+    "Topic :: System :: Systems Administration",
+]
+# The CLI needs only these. The desktop app adds the "gui" extra.
+dependencies = [
+    "netmiko>=4.4",
+    "PyYAML>=6.0",
+    "GitPython>=3.1",
+    "platformdirs>=4.0",
+    "keyring>=24.0",
+    "cryptography>=42.0",
+]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-qt>=4.4",
     "ruff>=0.5",
 ]
 gui = [
     "PySide6>=6.7",
-    "pytest-qt>=4.4",
 ]
 
 [project.scripts]
 tidemark = "tidemark.cli.main:main"
 tidemark-gui = "tidemark.gui.app:main"
 
-[tool.setuptools.dynamic]
-dependencies = { file = ["tidemark-requirements.txt"] }
-
 [tool.setuptools.packages.find]
 include = ["tidemark*"]
 exclude = ["legacy*", "tests*"]
+
+# The vendor profiles are YAML files read at run time. Without this they are
+# left out of the wheel and an installed (non-editable) Tidemark cannot load a
+# single profile. .github/scripts/check_wheel.py fails CI if that regresses.
+[tool.setuptools.package-data]
+"tidemark.profiles" = ["*.yaml"]
 
 [tool.ruff]
 line-length = 100
