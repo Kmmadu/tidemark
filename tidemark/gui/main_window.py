@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtGui import QAction, QCloseEvent
+from PySide6.QtGui import QAction, QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QStackedWidget,
+    QStyle,
     QSystemTrayIcon,
     QWidget,
 )
@@ -89,7 +90,15 @@ class MainWindow(QMainWindow):
 
         self._menu()
 
-        self._tray = QSystemTrayIcon(self)
+        # No bundled artwork yet: use the desktop theme's icon, falling back to
+        # a stock Qt one. A tray icon with no image prints "No Icon set" and
+        # shows as an empty slot on some desktops.
+        icon = QIcon.fromTheme(
+            "drive-harddisk",
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DriveHDIcon),
+        )
+        self.setWindowIcon(icon)
+        self._tray = QSystemTrayIcon(icon, self)
         self._tray.setToolTip(title)
         self._tray.setVisible(QSystemTrayIcon.isSystemTrayAvailable())
 
