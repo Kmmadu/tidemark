@@ -16,6 +16,9 @@ pre_commands:
 volatile_patterns:
   - "^# .*(last modified|uptime|version)"
   - "^# [A-Z][a-z]{2}/[0-9]{2}/[0-9]{4}"
+  # RouterOS 7 header: "# 2026-12-19 09:55:29 by RouterOS 7.21.5". The clock
+  # changes on every export, so keeping it would make every backup "changed".
+  - "^# [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} by RouterOS"
 invalid_patterns:
   - "bad command name"
   - "syntax error"
