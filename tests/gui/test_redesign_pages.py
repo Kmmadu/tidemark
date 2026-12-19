@@ -345,3 +345,19 @@ def test_settings_links_to_this_repository_not_the_legacy_one(db, tmp_path, qtbo
     text = page._repo_link.text()  # noqa: SLF001
     assert "Kmmadu/tidemark" in text
     assert "AutoConfigBackup" not in text
+
+
+def test_manage_credentials_without_a_store_explains_instead_of_crashing(
+    db, tmp_path, qtbot, monkeypatch,
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "information",
+        staticmethod(lambda _parent, title, *_a, **_k: shown.append(title)),
+    )
+    page = SettingsPage(db, _paths(tmp_path), store=None)
+    qtbot.addWidget(page)
+    page._manage_btn.click()  # noqa: SLF001
+    assert shown == ["Credentials"]

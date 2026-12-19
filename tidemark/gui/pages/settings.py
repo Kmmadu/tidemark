@@ -198,6 +198,16 @@ class SettingsPage(QWidget):
         self._backend_label.setText(factory.get_configured_backend())
 
     def _on_manage_credentials(self) -> None:
+        if self._store is None:
+            # Demo mode, environment credentials and the system keyring have no
+            # credential file to manage here. Say so instead of raising.
+            QMessageBox.information(
+                self, "Credentials",
+                "This session has no credential file to manage. That is the "
+                "case in demo mode, when credentials come from the environment, "
+                "or when the system keyring is in use.",
+            )
+            return
         dlg = CredentialsDialog(
             self._db, self._paths, self,
             store=self._store, unlocker=self._unlocker,
