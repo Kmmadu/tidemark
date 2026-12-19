@@ -32,6 +32,10 @@ class InvalidDeviceFieldError(ValueError):
     """Raised when a device field is invalid (host, port, credential_ref)."""
 
 
+class DeviceNameTaken(ValueError):
+    """Another device already uses this name (names are unique)."""
+
+
 class DeviceHasRestoreHistory(RuntimeError):
     """Raised when a device cannot be deleted because of restore history.
 
@@ -116,6 +120,13 @@ def _validate_custom_command(command: str | None) -> None:
         )
 
 
+def _name_taken_message(name: str) -> str:
+    return (
+        f"A device named '{name}' already exists. Choose a different name, "
+        "or edit the existing device."
+    )
+
+
 class DeviceRepo:
     """CRUD for the ``devices`` table."""
 
@@ -130,7 +141,17 @@ class DeviceRepo:
         _validate_profile_id(device.profile_id)
         _validate_custom_command(device.custom_command)
         now = _utc_iso(datetime.now(UTC))
-        cur = self._db.conn.execute(
+        try:
+            cur = self._insert_device(device, now)
+        except sqlite3.IntegrityError as exc:
+            if "devices.name" in str(exc):
+                raise DeviceNameTaken(_name_taken_message(device.name)) from exc
+            raise
+        device.id = int(cur.lastrowid)
+        return device
+
+    def _insert_device(self, device: Device, now: str):  # noqa: ANN202
+        return self._db.conn.execute(
             """
             INSERT INTO devices
                 (name, host, port, profile_id, group_name, enabled,
@@ -143,8 +164,6 @@ class DeviceRepo:
                 device.custom_command, now, now,
             ),
         )
-        device.id = int(cur.lastrowid)
-        return device
 
     def update(self, device: Device) -> None:
         if device.id is None:
@@ -170,19 +189,24 @@ class DeviceRepo:
         if stored is None or device.custom_command != stored.custom_command:
             _validate_custom_command(device.custom_command)
         now = _utc_iso(datetime.now(UTC))
-        self._db.conn.execute(
-            """
-            UPDATE devices SET
-                name = ?, host = ?, port = ?, profile_id = ?, group_name = ?,
-                enabled = ?, credential_ref = ?, custom_command = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                device.name, device.host, device.port, device.profile_id,
-                device.group, int(device.enabled), device.credential_ref,
-                device.custom_command, now, device.id,
-            ),
-        )
+        try:
+            self._db.conn.execute(
+                """
+                UPDATE devices SET
+                    name = ?, host = ?, port = ?, profile_id = ?, group_name = ?,
+                    enabled = ?, credential_ref = ?, custom_command = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    device.name, device.host, device.port, device.profile_id,
+                    device.group, int(device.enabled), device.credential_ref,
+                    device.custom_command, now, device.id,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            if "devices.name" in str(exc):
+                raise DeviceNameTaken(_name_taken_message(device.name)) from exc
+            raise
 
     def get_by_name(self, name: str) -> Device | None:
         row = self._db.conn.execute(

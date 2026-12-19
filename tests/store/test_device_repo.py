@@ -436,3 +436,22 @@ def test_snapshot_commit_sha_round_trip(tmp_path: Path) -> None:
     assert fetched2 is not None
     assert fetched2.commit_sha is None
     db.close()
+
+
+def test_duplicate_name_gives_a_plain_message_not_a_sqlite_error(tmp_path) -> None:
+    from tidemark.store.repositories import DeviceNameTaken
+
+    db = Database(tmp_path / "t.db")
+    migrate(db)
+    repo = DeviceRepo(db)
+    make = lambda n, h: Device(  # noqa: E731
+        name=n, host=h, port=22, profile_id="cisco_ios", credential_ref="default")
+    repo.add(make("chr-lab", "10.0.0.1"))
+    with pytest.raises(DeviceNameTaken) as err:
+        repo.add(make("chr-lab", "10.0.0.2"))
+    assert "already exists" in str(err.value)
+    assert "UNIQUE" not in str(err.value)
+    other = repo.add(make("other", "10.0.0.3"))
+    other.name = "chr-lab"
+    with pytest.raises(DeviceNameTaken):
+        repo.update(other)

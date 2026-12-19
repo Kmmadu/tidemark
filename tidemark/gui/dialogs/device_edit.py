@@ -18,7 +18,7 @@ from tidemark.core.models import Device
 from tidemark.core.profiles import ProfileRegistry
 from tidemark.store.db import Database
 from tidemark.store.paths import default_paths
-from tidemark.store.repositories import DeviceRepo
+from tidemark.store.repositories import DeviceNameTaken, DeviceRepo
 
 
 class DeviceEditDialog(QDialog):
@@ -95,6 +95,11 @@ class DeviceEditDialog(QDialog):
                 self._device.group = self._group.text().strip() or None
                 self._device.enabled = self._enabled.isChecked()
                 repo.update(self._device)
+        except DeviceNameTaken as exc:
+            QMessageBox.warning(self, "Name already used", str(exc))
+            self._name.setFocus()
+            self._name.selectAll()
+            return
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Error", str(exc))
             return

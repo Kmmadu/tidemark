@@ -361,3 +361,24 @@ def test_manage_credentials_without_a_store_explains_instead_of_crashing(
     qtbot.addWidget(page)
     page._manage_btn.click()  # noqa: SLF001
     assert shown == ["Credentials"]
+
+
+def test_add_dialog_reports_a_taken_name_in_plain_words(db, qtbot, monkeypatch) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from tidemark.gui.dialogs.device_edit import DeviceEditDialog
+
+    _device(db, "chr-lab")
+    shown: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning",
+        staticmethod(lambda _p, title, text, *_a, **_k: shown.append((title, text))),
+    )
+    dlg = DeviceEditDialog(db, None)
+    qtbot.addWidget(dlg)
+    dlg._name.setText("chr-lab")  # noqa: SLF001
+    dlg._host.setText("192.168.122.12")  # noqa: SLF001
+    dlg._on_ok()  # noqa: SLF001
+    assert shown and shown[0][0] == "Name already used"
+    assert "already exists" in shown[0][1]
+    assert "UNIQUE" not in shown[0][1]
