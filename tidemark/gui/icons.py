@@ -66,7 +66,7 @@ _SHAPES: dict[str, str] = {
     "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
 }
 
-_LOGO = (
+LOGO_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
     '<rect width="32" height="32" rx="9" fill="#0F766E"/>'
     '<g fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" '
@@ -109,7 +109,7 @@ def pixmap(name: str, colour: str, size: int = 20, stroke: float = 2.0) -> QPixm
 
 
 def logo_pixmap(size: int = 36) -> QPixmap:
-    return _render(_LOGO, size)
+    return _render(LOGO_SVG, size)
 
 
 def icon(name: str, colour: str, size: int = 20) -> QIcon:

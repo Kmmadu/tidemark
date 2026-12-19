@@ -134,12 +134,27 @@ def build_runners(paths, db, provider):
     return persisting, tester
 
 
+def _install_desktop(argv: list[str]) -> int:
+    """``tidemark-gui --install-desktop``: add the launcher and icon so the dock
+    and app menu show Tidemark instead of Python."""
+    from tidemark.gui.desktop import install_desktop_entry
+
+    _app = QApplication(argv)  # icon rendering needs one
+    for path in install_desktop_entry():
+        print(path)
+    print("Installed. Restart Tidemark; log out and in if the dock still shows Python.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
 
     if "--version" in argv[1:]:
         print(f"tidemark-gui {__version__}")
         return 0
+
+    if "--install-desktop" in argv[1:]:
+        return _install_desktop(argv)
 
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "WARNING"),
@@ -174,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
 
     app = QApplication(argv)
     app.setApplicationName("Tidemark")
+    # Must match the installed tidemark.desktop so the dock groups the window
+    # under it (Wayland identifies apps by this id, not by the window icon).
+    app.setDesktopFileName("tidemark")
     app.setApplicationVersion(__version__)
     apply_theme(app)
 

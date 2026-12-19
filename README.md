@@ -46,6 +46,8 @@ tidemark-gui --demo
 
 Demo mode uses a throwaway folder and fake devices. It never touches your real data and never opens an SSH connection.
 
+To get the Tidemark name and logo in your dock and app menu on Linux, run `tidemark-gui --install-desktop` once, then restart the app.
+
 ## Quick start (command line)
 
 ```
