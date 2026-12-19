@@ -10,6 +10,14 @@ Added
 - Cisco IOS restore: plan, risk flags, typed confirmation, pre-restore snapshot, verify-before-save, an audit table of every attempt.
 - Login-lockout breaker: a rejected credential stops further attempts on devices that share it.
 - Redaction for Cisco IOS and MikroTik RouterOS; backups for other vendors refuse to run with `store_raw` off.
+- Redesigned desktop interface: teal-accent light and dark themes that follow the system, sidebar with icons, summary cards, status badges, a per-device action menu, searchable history, empty states.
+- `tidemark-gui --install-desktop` adds the Tidemark name and icon to the Linux dock and app menu.
+- A result line after Backup now says whether a new snapshot was saved or nothing changed.
+
+Fixed
+- RouterOS 7 export headers carry a timestamp that changes on every export; it is now ignored, so unchanged devices are reported as unchanged (found on a real CHR, RouterOS 7.21.5).
+- Adding a device with a name already in use shows a plain message instead of a database error.
+- Manage credentials no longer raises when there is no credential file (demo mode, environment credentials, keyring).
 - Credential storage in the system keyring or an encrypted file; the GUI asks to unlock, workers never prompt.
 - `--demo` mode with fake devices in a throwaway folder.
 
