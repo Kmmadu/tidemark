@@ -531,3 +531,32 @@ def test_dashboard_banner_shows_schedule(db, qtbot, fake_systemd) -> None:
     page.refresh()
     assert "every day at 05:30" in page._banner.text()
     assert page._banner.isVisible()
+
+
+def test_settings_alert_switch_saves_and_defaults_on(db, tmp_path, qtbot) -> None:
+    from tidemark.daemon import notify
+    page = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(page)
+    assert page._alert_check.isChecked()
+    page._alert_check.setChecked(False)
+    assert notify.alerts_enabled(db) is False
+    again = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(again)
+    assert not again._alert_check.isChecked()
+
+
+def test_settings_test_notification_reports_both_outcomes(
+    db, tmp_path, qtbot, monkeypatch,
+) -> None:
+    from tidemark.daemon import notify
+    page = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(page)
+    page.show()
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(notify, "send_desktop", lambda t, b, **k: sent.append((t, b)) or True)
+    page._alert_test.click()
+    assert sent and "test" in sent[0][0].lower()
+    assert "Test notification sent" in page._alert_status.text()
+    monkeypatch.setattr(notify, "send_desktop", lambda *a, **k: False)
+    page._alert_test.click()
+    assert "notify-send" in page._alert_status.text()

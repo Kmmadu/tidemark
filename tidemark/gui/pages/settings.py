@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tidemark.daemon import schedule
+from tidemark.daemon import notify, schedule
 from tidemark.gui.dialogs.credentials import CredentialsDialog
 from tidemark.gui.icons import bind_icon
 from tidemark.gui.unlock import Unlocker
@@ -141,12 +141,34 @@ class SettingsPage(QWidget):
             "Uses this computer's clock. If it is off at that time, the backup "
             "runs the next time it starts. Press Apply to save.",
         )
+        self._alert_check = QCheckBox("On")
+        self._alert_check.setAccessibleName("Notify me when an automatic backup fails")
+        self._alert_check.setChecked(notify.alerts_enabled(db))
+        self._alert_check.stateChanged.connect(self._on_alert_changed)
+        self._alert_test = QPushButton("Send test")
+        self._alert_test.setAccessibleName("Send a test notification")
+        self._alert_test.clicked.connect(self._on_test_alert)
+        alert_controls = QWidget()
+        alert_lay = QHBoxLayout(alert_controls)
+        alert_lay.setContentsMargins(0, 0, 0, 0)
+        alert_lay.setSpacing(12)
+        alert_lay.addWidget(self._alert_check)
+        alert_lay.addWidget(self._alert_test)
+        auto.add_row(
+            "Notify me when a backup fails", alert_controls,
+            "A desktop notification when an automatic backup fails or cannot start.",
+        )
         self._sched_status = QLabel()
         self._sched_status.setObjectName("muted")
         self._sched_status.setWordWrap(True)
+        self._alert_status = QLabel()
+        self._alert_status.setObjectName("muted")
+        self._alert_status.setWordWrap(True)
+        self._alert_status.setVisible(False)
         self._sched_warning = Notice("warning")
         self._sched_error = Notice("danger")
         auto._lay.addWidget(self._sched_status)
+        auto._lay.addWidget(self._alert_status)
         auto._lay.addSpacing(8)
         auto._lay.addWidget(self._sched_warning)
         auto._lay.addWidget(self._sched_error)
@@ -269,6 +291,23 @@ class SettingsPage(QWidget):
             self._sched_status.setText(
                 f"On. Every day at {when}. Next backup: {nxt:%a %d %b at %H:%M}."
             )
+
+    def _on_alert_changed(self, _state: int) -> None:
+        notify.set_alerts_enabled(self._db, self._alert_check.isChecked())
+
+    def _on_test_alert(self) -> None:
+        ok = notify.send_desktop(
+            "Tidemark: test notification",
+            "If you can read this, failed automatic backups will reach you.",
+        )
+        self._alert_status.setText(
+            "Test notification sent. If you did not see it, check your desktop's "
+            "Do Not Disturb setting."
+            if ok else
+            "Could not show a notification. Install notify-send (package "
+            "libnotify-bin on Ubuntu) and make sure a desktop session is running."
+        )
+        self._alert_status.setVisible(True)
 
     def _on_apply_schedule(self) -> None:
         self._sched_error.setVisible(False)

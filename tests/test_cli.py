@@ -43,7 +43,7 @@ def xdg(tmp_path: Path) -> Path:
 def test_version(xdg: Path) -> None:
     r = _run(["--version"], xdg)
     assert r.returncode == 0
-    assert r.stdout.strip() == "tidemark 0.1.0"
+    assert r.stdout.strip() == "tidemark 0.2.0"
 
 
 def test_init(xdg: Path) -> None:

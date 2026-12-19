@@ -86,7 +86,7 @@ from tidemark.core.restore import (
     plan_restore,
 )
 from tidemark.core.restore_risk_ios import Severity
-from tidemark.daemon import schedule
+from tidemark.daemon import notify, schedule
 from tidemark.store.credentials import (
     CredentialStore,
     CredentialStoreFactory,
@@ -445,6 +445,15 @@ def cmd_device_disable(args: argparse.Namespace) -> int:
     finally:
         ctx.close()
 
+def _alert_failures(db: Database, failures: list[tuple[str, str]]) -> None:
+    """Tell the person, on the desktop, that an unattended run failed."""
+    if not notify.alerts_enabled(db):
+        return
+    title, text = notify.summarise_failures(failures)
+    if not notify.send_desktop(title, text):
+        _warn("could not show a desktop notification (is notify-send installed?)")
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     if not args.all and not args.device:
         _warn("specify --all or --device NAME")
@@ -480,6 +489,8 @@ def cmd_backup(args: argparse.Namespace) -> int:
             )
         except (CredentialStoreUnavailable, CredentialError, OSError) as exc:
             _warn(str(exc))
+            if unattended:
+                _alert_failures(ctx.db, [("all devices", f"could not start: {exc}")])
             return 1
         if unattended:
             print(f"tidemark backup (unattended) {datetime.now(UTC):%Y-%m-%d %H:%M:%S} UTC")
@@ -493,11 +504,13 @@ def cmd_backup(args: argparse.Namespace) -> int:
         auth_tracker = AuthFailureTracker()
 
         counts = {"OK": 0, "UNCHANGED": 0, "FAILED": 0}
+        failures: list[tuple[str, str]] = []
         for device in devices:
             ticket = auth_tracker.begin(device.credential_ref or "default")
             if not ticket.proceed:
                 counts["FAILED"] += 1
                 msg = ticket.skip_message()
+                failures.append((device.name, msg))
                 now = datetime.now(UTC)
                 record_failed_run(
                     ctx.db, device,
@@ -510,6 +523,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
                     credentials = resolve_credentials(device, provider)
                 except (CredentialError, OSError) as exc:
                     counts["FAILED"] += 1
+                    failures.append((device.name, str(exc)))
                     print(f"[FAILED]     {device.name:<24}{redact(str(exc))}")
                     continue
                 try:
@@ -521,10 +535,12 @@ def cmd_backup(args: argparse.Namespace) -> int:
                     )
                 except DeviceLockedError as exc:
                     counts["FAILED"] += 1
+                    failures.append((device.name, str(exc)))
                     print(f"[BUSY]       {device.name:<24}{redact(str(exc))}")
                     continue
                 except Exception as exc:  # noqa: BLE001
                     counts["FAILED"] += 1
+                    failures.append((device.name, str(exc)))
                     print(f"[FAILED]     {device.name:<24}{redact(str(exc))}")
                     continue
                 if result.status is RunStatus.SUCCESS:
@@ -535,10 +551,13 @@ def cmd_backup(args: argparse.Namespace) -> int:
                     print(f"[UNCHANGED]  {device.name:<24}no config change")
                 else:
                     counts["FAILED"] += 1
+                    failures.append((device.name, result.error or "unknown"))
                     print(f"[FAILED]     {device.name:<24}{redact(result.error or 'unknown')}")
             finally:
                 ticket.finish(OTHER)
         print(f"done: {counts['OK']} OK, {counts['UNCHANGED']} UNCHANGED, {counts['FAILED']} FAILED")
+        if unattended and failures:
+            _alert_failures(ctx.db, failures)
         return 0 if counts["FAILED"] == 0 else 1
     finally:
         ctx.close()

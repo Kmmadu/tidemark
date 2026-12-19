@@ -38,12 +38,14 @@ A scheduled run cannot ask for a password, so it needs credentials it can read b
 - **System keyring** (the default): works while you are logged in and the keyring is unlocked.
 - **Encrypted file**: add `--passphrase-file PATH` to `schedule install`, where PATH is a file only you can read (`chmod 600`). The passphrase is not stored in the timer, only the file's path. If you do not want that file on disk, use the keyring.
 
-Failures show in the run history and make the command exit with status 1. `journalctl --user -u tidemark-backup` shows the output of past runs.
+**Alerts.** If an automatic backup fails, or cannot start (for example the keyring is locked), Tidemark shows a desktop notification naming the devices and a short reason. Turn this on or off, and send a test notification, in Settings. It needs `notify-send` (`sudo apt install libnotify-bin` on Ubuntu).
+
+Failures also show in the run history and make the command exit with status 1. `journalctl --user -u tidemark-backup` shows the output of past runs.
 
 ## What it does not do yet
 
 - No always-running background process. Daily backups use a systemd timer instead (see above).
-- No alerts (email, Slack, desktop).
+- No email or Slack alerts. Failed automatic backups only produce a desktop notification.
 - Restore works for **Cisco IOS only**. Other vendors can be backed up and diffed but not restored.
 - Redaction covers Cisco IOS and MikroTik RouterOS only. For the other vendors, Tidemark **refuses to back up** when `store_raw` is off, rather than store secrets it cannot hide.
 - The `custom` profile (a user-typed fetch command) is disabled.
