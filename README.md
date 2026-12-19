@@ -10,6 +10,8 @@ Everything runs on your machine. There is no server, no account and no cloud ser
 
 ![Tidemark device inventory](docs/images/devices.png)
 
+![Tidemark history and diff](docs/images/history-diff.png)
+
 ## What it does today (v0.1)
 
 - **Back up** devices on demand, one or all, from the GUI or the CLI.
