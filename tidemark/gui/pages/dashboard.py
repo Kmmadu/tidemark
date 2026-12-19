@@ -171,8 +171,8 @@ class DashboardPage(QWidget):
         daemon_status = SettingsRepo(self._db).get("daemon.status") or "not running"
         if daemon_status == "not running":
             self._banner.setText(
-                "Backups run when you start them. Scheduled backups arrive "
-                "in a later version."
+                "Backups run when you start them. To run them every day, use "
+                "tidemark schedule install in a terminal."
             )
             self._banner.setVisible(True)
         else:

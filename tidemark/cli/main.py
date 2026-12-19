@@ -62,6 +62,7 @@ from pathlib import Path
 
 from tidemark import __version__
 from tidemark.core.credentials import (
+    CredentialError,
     CredentialNotFound,
     CredentialProvider,
     StaticCredentialProvider,
@@ -85,11 +86,13 @@ from tidemark.core.restore import (
     plan_restore,
 )
 from tidemark.core.restore_risk_ios import Severity
+from tidemark.daemon import schedule
 from tidemark.store.credentials import (
     CredentialStore,
     CredentialStoreFactory,
     CredentialStoreUnavailable,
     EncryptedFileStore,
+    FilePassphraseProvider,
     InteractivePassphraseProvider,
     KeyringStore,
     StoreCredentialProvider,
@@ -130,8 +133,10 @@ class _Context:
     def close(self) -> None:
         self.db.close()
 
-    def open_credential_store(self) -> CredentialStore:
+    def open_credential_store(self, *, unattended: bool = False) -> CredentialStore:
         factory = CredentialStoreFactory(self.paths.config_dir, self.db)
+        if unattended:
+            return _open_unattended_store(factory)
         provider = passphrase_provider_from_env() or InteractivePassphraseProvider()
         return factory.open(passphrase_provider=provider)
 
@@ -194,7 +199,36 @@ def _require_restore_allowed() -> bool:
     return True
 
 
-def _provider_from_flag(ctx: _Context, use_env: bool) -> CredentialProvider:
+def _open_unattended_store(factory: CredentialStoreFactory) -> CredentialStore:
+    """Open the credential store for a run nobody is watching.
+
+    Never prompts. The system keyring is used as is. The encrypted file is
+    used only when ``TIDEMARK_PASSPHRASE_FILE`` names a mode-0600 file; the
+    plain ``TIDEMARK_PASSPHRASE`` variable is ignored here because it shows
+    up in process listings.
+    """
+    passfile = os.getenv("TIDEMARK_PASSPHRASE_FILE")
+    provider = FilePassphraseProvider(Path(passfile)) if passfile else _NoPrompt()
+    store = factory.open(passphrase_provider=provider)
+    if store.kind == "file" and not passfile:
+        raise CredentialStoreUnavailable(
+            "unattended runs cannot unlock the encrypted credential file: "
+            "there is nobody to type the passphrase. Use the system keyring "
+            "(tidemark credentials set-backend keyring, then "
+            "tidemark credentials migrate-file-to-keyring), or point "
+            "TIDEMARK_PASSPHRASE_FILE at a mode-0600 file."
+        )
+    return store
+
+
+class _NoPrompt:
+    def __call__(self) -> str:
+        raise CredentialStoreUnavailable("no passphrase available for an unattended run")
+
+
+def _provider_from_flag(
+    ctx: _Context, use_env: bool, *, unattended: bool = False,
+) -> CredentialProvider:
     """Return the credential provider for this invocation.
 
     Default: the store wrapped in ``StoreCredentialProvider`` — the store's
@@ -206,7 +240,7 @@ def _provider_from_flag(ctx: _Context, use_env: bool) -> CredentialProvider:
     """
     if use_env:
         return StaticCredentialProvider(read_credentials())
-    store = ctx.open_credential_store()
+    store = ctx.open_credential_store(unattended=unattended)
     return StoreCredentialProvider(store)
 
 
@@ -419,6 +453,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
         _warn("--all and --device are mutually exclusive")
         return 2
 
+    unattended = bool(getattr(args, "unattended", False))
     paths = default_paths()
     paths.ensure_dirs()
     ctx = _Context(paths)
@@ -440,10 +475,14 @@ def cmd_backup(args: argparse.Namespace) -> int:
         config_repo = ConfigRepo(paths.configs_git_dir)
 
         try:
-            provider = _provider_from_flag(ctx, args.use_env_credentials)
-        except CredentialStoreUnavailable as exc:
+            provider = _provider_from_flag(
+                ctx, args.use_env_credentials, unattended=unattended,
+            )
+        except (CredentialStoreUnavailable, CredentialError, OSError) as exc:
             _warn(str(exc))
             return 1
+        if unattended:
+            print(f"tidemark backup (unattended) {datetime.now(UTC):%Y-%m-%d %H:%M:%S} UTC")
 
         # One auth-failure tracker for the whole loop. Before each device we
         # ask it whether to proceed (``begin``); after two auth failures on
@@ -469,7 +508,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
             try:
                 try:
                     credentials = resolve_credentials(device, provider)
-                except CredentialNotFound as exc:
+                except (CredentialError, OSError) as exc:
                     counts["FAILED"] += 1
                     print(f"[FAILED]     {device.name:<24}{redact(str(exc))}")
                     continue
@@ -503,6 +542,45 @@ def cmd_backup(args: argparse.Namespace) -> int:
         return 0 if counts["FAILED"] == 0 else 1
     finally:
         ctx.close()
+
+
+def cmd_schedule_install(args: argparse.Namespace) -> int:
+    try:
+        st = schedule.install(args.time, passphrase_file=args.passphrase_file)
+    except schedule.ScheduleError as exc:
+        _warn(str(exc))
+        return 1
+    print(f"scheduled: every day at {st.time} (computer time)")
+    if st.next_run:
+        print(f"next run: {st.next_run}")
+    print("If the computer is off at that time, the backup runs at the next start.")
+    return 0
+
+
+def cmd_schedule_remove(_args: argparse.Namespace) -> int:
+    try:
+        removed = schedule.remove()
+    except schedule.ScheduleError as exc:
+        _warn(str(exc))
+        return 1
+    print("schedule removed" if removed else "no schedule was installed")
+    return 0
+
+
+def cmd_schedule_status(_args: argparse.Namespace) -> int:
+    try:
+        st = schedule.status()
+    except schedule.ScheduleError as exc:
+        _warn(str(exc))
+        return 1
+    if not st.installed:
+        print("no schedule installed")
+        return 0
+    print(f"scheduled: every day at {st.time or 'unknown'}")
+    print(f"timer enabled: {'yes' if st.enabled else 'no'}")
+    if st.next_run:
+        print(f"next run: {st.next_run}")
+    return 0
 
 
 def cmd_history(args: argparse.Namespace) -> int:
@@ -1248,7 +1326,30 @@ def _build_parser() -> argparse.ArgumentParser:
     p_b.add_argument("--all", action="store_true")
     p_b.add_argument("--device")
     _add_use_env_flag(p_b)
+    p_b.add_argument(
+        "--unattended",
+        action="store_true",
+        help="For timers and cron: never prompt. Uses the system keyring, or "
+             "the encrypted file only with TIDEMARK_PASSPHRASE_FILE. "
+             "Exit status 1 if any device failed.",
+    )
     p_b.set_defaults(func=cmd_backup)
+
+    p_s = sub.add_parser("schedule", help="Run backups automatically every day.")
+    s_sub = p_s.add_subparsers(dest="schedule_cmd", required=True)
+    p_si = s_sub.add_parser("install", help="Install (or change) the daily backup timer.")
+    p_si.add_argument("--time", required=True, help="Time of day, 24-hour, e.g. 02:30")
+    p_si.add_argument(
+        "--passphrase-file",
+        type=Path,
+        help="Mode-0600 file holding the credential-file passphrase. "
+             "Not needed when the system keyring is used.",
+    )
+    p_si.set_defaults(func=cmd_schedule_install)
+    s_sub.add_parser("remove", help="Remove the timer.").set_defaults(
+        func=cmd_schedule_remove)
+    s_sub.add_parser("status", help="Show the timer.").set_defaults(
+        func=cmd_schedule_status)
 
     p_h = sub.add_parser("history", help="Recent runs for a device.")
     p_h.add_argument("--device", required=True)

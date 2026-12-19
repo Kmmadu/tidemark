@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Added
+- `tidemark schedule install --time HH:MM | remove | status`: a daily backup through a systemd user timer. A missed run happens at the next start.
+- `tidemark backup --all --unattended`: never prompts; uses the system keyring, or the encrypted file only through `TIDEMARK_PASSPHRASE_FILE`. The plain `TIDEMARK_PASSPHRASE` variable is ignored in this mode.
+
+Changed
+- `tidemark backup` prints a failed-device line instead of a traceback when a credential cannot be read.
+
 ## 0.1.0 - 2026-12-19
 
 First release. A native rewrite of AutoConfigBackup.
