@@ -452,6 +452,8 @@ def _alert_failures(db: Database, failures: list[tuple[str, str]]) -> None:
     title, text = notify.summarise_failures(failures)
     if not notify.send_desktop(title, text):
         _warn("could not show a desktop notification (is notify-send installed?)")
+    if notify.sound_enabled(db) and not notify.play_sound():
+        _warn("could not play the alert sound (is canberra-gtk-play or paplay installed?)")
 
 
 def cmd_backup(args: argparse.Namespace) -> int:

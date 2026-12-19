@@ -18,6 +18,9 @@ from tidemark.store.db import Database
 from tidemark.store.repositories import SettingsRepo
 
 ALERTS_KEY = "alerts.desktop"
+SOUND_KEY = "alerts.sound"
+SOUND_ID = "dialog-warning"
+SOUND_FILE = "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
 MAX_NAMES = 3
 MAX_REASON = 90
 
@@ -31,6 +34,15 @@ def alerts_enabled(db: Database) -> bool:
 
 def set_alerts_enabled(db: Database, enabled: bool) -> None:
     SettingsRepo(db).set(ALERTS_KEY, "true" if enabled else "false")
+
+
+def sound_enabled(db: Database) -> bool:
+    """On unless the person turned it off."""
+    return (SettingsRepo(db).get(SOUND_KEY) or "true").lower() != "false"
+
+
+def set_sound_enabled(db: Database, enabled: bool) -> None:
+    SettingsRepo(db).set(SOUND_KEY, "true" if enabled else "false")
 
 
 def _short(text: str) -> str:
@@ -55,6 +67,35 @@ def _default_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
 
 
+def play_sound(
+    *,
+    run: Runner = _default_runner,
+    which: Callable[[str], str | None] = shutil.which,
+    sound_file: str = SOUND_FILE,
+) -> bool:
+    """Play the alert sound from the desktop's sound theme. True if one player ran OK.
+
+    Tries ``canberra-gtk-play`` (uses the theme), then ``paplay`` and ``pw-play``
+    with the freedesktop warning sound file.
+    """
+    from pathlib import Path
+
+    attempts: list[list[str]] = []
+    if (exe := which("canberra-gtk-play")) is not None:
+        attempts.append([exe, f"--id={SOUND_ID}", "--description=Tidemark alert"])
+    if Path(sound_file).exists():
+        for player in ("paplay", "pw-play"):
+            if (exe := which(player)) is not None:
+                attempts.append([exe, sound_file])
+    for cmd in attempts:
+        try:
+            if run(cmd).returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
 def send_desktop(
     title: str,
     body: str,
@@ -68,7 +109,7 @@ def send_desktop(
         return False
     cmd = [
         exe, "--app-name=Tidemark", "--urgency=critical", "--icon=dialog-warning",
-        "--", title, body,
+        f"--hint=string:sound-name:{SOUND_ID}", "--", title, body,
     ]
     try:
         return run(cmd).returncode == 0

@@ -553,6 +553,7 @@ def test_settings_test_notification_reports_both_outcomes(
     qtbot.addWidget(page)
     page.show()
     sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(notify, "play_sound", lambda **k: True)
     monkeypatch.setattr(notify, "send_desktop", lambda t, b, **k: sent.append((t, b)) or True)
     page._alert_test.click()
     assert sent and "test" in sent[0][0].lower()
@@ -560,3 +561,21 @@ def test_settings_test_notification_reports_both_outcomes(
     monkeypatch.setattr(notify, "send_desktop", lambda *a, **k: False)
     page._alert_test.click()
     assert "notify-send" in page._alert_status.text()
+
+
+def test_settings_sound_switch_saves_and_test_reports_a_silent_player(
+    db, tmp_path, qtbot, monkeypatch,
+) -> None:
+    from tidemark.daemon import notify
+    page = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(page)
+    page.show()
+    assert page._sound_check.isChecked()
+    monkeypatch.setattr(notify, "send_desktop", lambda *a, **k: True)
+    monkeypatch.setattr(notify, "play_sound", lambda **k: False)
+    page._alert_test.click()
+    assert "sound could not be played" in page._alert_status.text()
+    page._sound_check.setChecked(False)
+    assert notify.sound_enabled(db) is False
+    page._alert_test.click()  # sound off: not attempted, so not reported
+    assert "sound could not be played" not in page._alert_status.text()

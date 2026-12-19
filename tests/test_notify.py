@@ -154,3 +154,73 @@ def test_unattended_run_that_cannot_start_notifies(lab: dict, tmp_path: Path) ->
     text = lab["log"].read_text()
     assert "Tidemark: 1 backup failed" in text
     assert "all devices" in text and "could not start" in text
+
+
+def test_sound_switch_defaults_on_and_persists(tmp_path: Path) -> None:
+    db = Database(tmp_path / "s.db")
+    migrate(db)
+    assert notify.sound_enabled(db) is True
+    notify.set_sound_enabled(db, False)
+    assert notify.sound_enabled(db) is False
+
+
+def _present(*names: str):
+    return lambda n: f"/usr/bin/{n}" if n in names else None
+
+
+def test_play_sound_prefers_the_sound_theme_player(tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+
+    def ok(cmd: list[str]):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    sound = tmp_path / "w.oga"
+    sound.write_bytes(b"x")
+    assert notify.play_sound(run=ok, which=_present("canberra-gtk-play", "paplay"),
+                             sound_file=str(sound)) is True
+    assert len(seen) == 1 and seen[0][0].endswith("canberra-gtk-play")
+
+
+def test_play_sound_falls_back_to_paplay(tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+
+    def fail_first(cmd: list[str]):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1 if "canberra" in cmd[0] else 0, "", "")
+
+    sound = tmp_path / "w.oga"
+    sound.write_bytes(b"x")
+    assert notify.play_sound(run=fail_first, which=_present("canberra-gtk-play", "paplay"),
+                             sound_file=str(sound)) is True
+    assert seen[-1] == ["/usr/bin/paplay", str(sound)]
+
+
+def test_play_sound_with_no_player_returns_false(tmp_path: Path) -> None:
+    assert notify.play_sound(which=_present(), sound_file=str(tmp_path / "none")) is False
+
+
+def test_unattended_failure_also_plays_the_sound(lab: dict, tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    played = tmp_path / "played.txt"
+    player = bin_dir / "canberra-gtk-play"
+    player.write_text(f'#!/bin/sh\necho "$@" >> "{played}"\n')
+    player.chmod(player.stat().st_mode | stat.S_IXUSR)
+    r = lab["run"]("backup", "--all", "--unattended")
+    assert r.returncode == 1
+    assert "--id=dialog-warning" in played.read_text()
+
+
+def test_sound_off_stays_silent(lab: dict, tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    played = tmp_path / "played.txt"
+    player = bin_dir / "canberra-gtk-play"
+    player.write_text(f'#!/bin/sh\necho "$@" >> "{played}"\n')
+    player.chmod(player.stat().st_mode | stat.S_IXUSR)
+    db = Database(default_paths().db_path)
+    migrate(db)
+    notify.set_sound_enabled(db, False)
+    db.close()
+    lab["run"]("backup", "--all", "--unattended")
+    assert not played.exists()
+    assert lab["log"].exists()  # the notification itself still went out

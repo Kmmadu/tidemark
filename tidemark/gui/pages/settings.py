@@ -158,6 +158,15 @@ class SettingsPage(QWidget):
             "Notify me when a backup fails", alert_controls,
             "A desktop notification when an automatic backup fails or cannot start.",
         )
+        self._sound_check = QCheckBox("On")
+        self._sound_check.setAccessibleName("Play a sound with the notification")
+        self._sound_check.setChecked(notify.sound_enabled(db))
+        self._sound_check.stateChanged.connect(self._on_sound_changed)
+        auto.add_row(
+            "Play a sound", self._sound_check,
+            "A short warning sound with the notification, so you notice it when "
+            "you are away from the screen.",
+        )
         self._sched_status = QLabel()
         self._sched_status.setObjectName("muted")
         self._sched_status.setWordWrap(True)
@@ -295,18 +304,31 @@ class SettingsPage(QWidget):
     def _on_alert_changed(self, _state: int) -> None:
         notify.set_alerts_enabled(self._db, self._alert_check.isChecked())
 
+    def _on_sound_changed(self, _state: int) -> None:
+        notify.set_sound_enabled(self._db, self._sound_check.isChecked())
+
     def _on_test_alert(self) -> None:
         ok = notify.send_desktop(
             "Tidemark: test notification",
             "If you can read this, failed automatic backups will reach you.",
         )
-        self._alert_status.setText(
-            "Test notification sent. If you did not see it, check your desktop's "
-            "Do Not Disturb setting."
-            if ok else
-            "Could not show a notification. Install notify-send (package "
-            "libnotify-bin on Ubuntu) and make sure a desktop session is running."
-        )
+        heard = notify.play_sound() if self._sound_check.isChecked() else None
+        if not ok:
+            text = (
+                "Could not show a notification. Install notify-send (package "
+                "libnotify-bin on Ubuntu) and make sure a desktop session is running."
+            )
+        else:
+            text = (
+                "Test notification sent. If you did not see it, check your "
+                "desktop's Do Not Disturb setting."
+            )
+        if heard is False:
+            text += (
+                " The sound could not be played; install canberra-gtk-play "
+                "(libcanberra-gtk3-module) or pulseaudio-utils."
+            )
+        self._alert_status.setText(text)
         self._alert_status.setVisible(True)
 
     def _on_apply_schedule(self) -> None:
