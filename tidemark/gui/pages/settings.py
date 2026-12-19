@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTime
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -15,13 +15,16 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from tidemark.daemon import schedule
 from tidemark.gui.dialogs.credentials import CredentialsDialog
 from tidemark.gui.icons import bind_icon
 from tidemark.gui.unlock import Unlocker
+from tidemark.gui.widgets.badge import Notice
 from tidemark.gui.widgets.page_header import PageHeader
 from tidemark.store.db import Database
 from tidemark.store.paths import Paths
@@ -87,8 +90,10 @@ class SettingsPage(QWidget):
         *,
         store=None,
         unlocker: Unlocker | None = None,
+        demo: bool = False,
     ) -> None:
         super().__init__()
+        self._demo = demo
         self._db = db
         self._paths = paths
         self._store = store
@@ -111,6 +116,41 @@ class SettingsPage(QWidget):
         self._backend_label.setObjectName("muted")
         creds.add_row("Storage backend", self._backend_label,
                       "Passwords are never written to the config repository or the logs.")
+
+        # Automatic backups
+        auto = Section(
+            "Automatic backups",
+            "Back up every enabled device once a day, even when Tidemark is closed.",
+        )
+        self._sched_check = QCheckBox("On")
+        self._sched_check.setAccessibleName("Back up every day")
+        self._sched_time = QTimeEdit(QTime(2, 0))
+        self._sched_time.setDisplayFormat("HH:mm")
+        self._sched_time.setAccessibleName("Backup time of day")
+        self._sched_apply = QPushButton("Apply")
+        self._sched_apply.setAccessibleName("Apply the backup schedule")
+        self._sched_apply.clicked.connect(self._on_apply_schedule)
+        controls = QWidget()
+        controls_lay = QHBoxLayout(controls)
+        controls_lay.setContentsMargins(0, 0, 0, 0)
+        controls_lay.setSpacing(12)
+        for widget in (self._sched_check, self._sched_time, self._sched_apply):
+            controls_lay.addWidget(widget)
+        auto.add_row(
+            "Back up every day", controls,
+            "Uses this computer's clock. If it is off at that time, the backup "
+            "runs the next time it starts. Press Apply to save.",
+        )
+        self._sched_status = QLabel()
+        self._sched_status.setObjectName("muted")
+        self._sched_status.setWordWrap(True)
+        self._sched_warning = Notice("warning")
+        self._sched_error = Notice("danger")
+        auto._lay.addWidget(self._sched_status)
+        auto._lay.addSpacing(8)
+        auto._lay.addWidget(self._sched_warning)
+        auto._lay.addWidget(self._sched_error)
+        auto._lay.addSpacing(12)
 
         # Storage
         storage = Section("Storage", "What Tidemark keeps on this computer.")
@@ -170,7 +210,7 @@ class SettingsPage(QWidget):
         col_lay = QVBoxLayout(column)
         col_lay.setContentsMargins(0, 0, 12, 0)
         col_lay.setSpacing(16)
-        for section in (creds, storage, display, about):
+        for section in (creds, auto, storage, display, about):
             col_lay.addWidget(section)
         col_lay.addStretch(1)
 
@@ -195,7 +235,52 @@ class SettingsPage(QWidget):
     def refresh(self) -> None:
         from tidemark.store.credentials import CredentialStoreFactory
         factory = CredentialStoreFactory(self._paths.config_dir, self._db)
-        self._backend_label.setText(factory.get_configured_backend())
+        backend = factory.get_configured_backend()
+        self._backend_label.setText(backend)
+        self._refresh_schedule(backend)
+
+    def _refresh_schedule(self, backend: str) -> None:
+        when = schedule.read_time()
+        installed = when is not None
+        self._sched_check.setChecked(installed)
+        if when is not None:
+            self._sched_time.setTime(QTime.fromString(when, "HH:mm"))
+        # A scheduled run cannot type the passphrase for the encrypted file.
+        blocked = backend == "file"
+        usable = (installed or not blocked) and not self._demo
+        for widget in (self._sched_check, self._sched_time, self._sched_apply):
+            widget.setEnabled(usable)
+        self._sched_warning.setText(
+            "Your credentials are in the encrypted file, and an automatic run "
+            "cannot type its passphrase. Move them to the system keyring "
+            "(tidemark credentials migrate-file-to-keyring), or set up the "
+            "schedule from the command line with --passphrase-file."
+        )
+        self._sched_warning.setVisible(blocked and not self._demo)
+        if self._demo:
+            self._sched_status.setText(
+                "Demo mode uses fake devices, so automatic backups are not available here."
+            )
+            return
+        if when is None:
+            self._sched_status.setText("Off. Backups run only when you start them.")
+        else:
+            nxt = schedule.next_occurrence(when)
+            self._sched_status.setText(
+                f"On. Every day at {when}. Next backup: {nxt:%a %d %b at %H:%M}."
+            )
+
+    def _on_apply_schedule(self) -> None:
+        self._sched_error.setVisible(False)
+        try:
+            if self._sched_check.isChecked():
+                schedule.install(self._sched_time.time().toString("HH:mm"))
+            else:
+                schedule.remove()
+        except schedule.ScheduleError as exc:
+            self._sched_error.setText(str(exc))
+            self._sched_error.setVisible(True)
+        self.refresh()
 
     def _on_manage_credentials(self) -> None:
         if self._store is None:

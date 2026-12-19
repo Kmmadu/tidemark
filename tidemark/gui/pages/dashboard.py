@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from tidemark.core.engine import BackupRunner
+from tidemark.daemon import schedule
 from tidemark.gui.icons import bind_icon
 from tidemark.gui.models.run_model import RunTableModel
 from tidemark.gui.unlock import RetryOnce, Unlocker, guarded, park_worker
@@ -169,10 +170,18 @@ class DashboardPage(QWidget):
         self._update_overview(devices, status)
 
         daemon_status = SettingsRepo(self._db).get("daemon.status") or "not running"
-        if daemon_status == "not running":
+        when = schedule.read_time()
+        if when is not None:
+            nxt = schedule.next_occurrence(when)
             self._banner.setText(
-                "Backups run when you start them. To run them every day, use "
-                "tidemark schedule install in a terminal."
+                f"Automatic backups are on: every day at {when}. "
+                f"Next backup {nxt:%a %d %b at %H:%M}."
+            )
+            self._banner.setVisible(True)
+        elif daemon_status == "not running":
+            self._banner.setText(
+                "Backups run when you start them. You can turn on daily "
+                "backups in Settings."
             )
             self._banner.setVisible(True)
         else:

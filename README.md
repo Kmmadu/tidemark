@@ -21,7 +21,9 @@ Everything runs on your machine. There is no server, no account and no cloud ser
 - **Protect your accounts.** After two rejected logins on a credential, Tidemark stops trying it on the other devices that share it, so a wrong password cannot lock out a fleet.
 - **Keep secrets out of storage if you ask.** With `store_raw` off (Settings page), secrets are replaced by a marker before anything is hashed or written (Cisco IOS and MikroTik RouterOS only; see Limits).
 
-## Daily backups (command line)
+## Daily backups
+
+Turn them on in **Settings → Automatic backups**, or from the command line:
 
 ```
 tidemark schedule install --time 02:30
@@ -40,7 +42,7 @@ Failures show in the run history and make the command exit with status 1. `journ
 
 ## What it does not do yet
 
-- No background daemon, and no schedule screen in the app yet. Daily backups are set up from the command line (see below).
+- No always-running background process. Daily backups use a systemd timer instead (see above).
 - No alerts (email, Slack, desktop).
 - Restore works for **Cisco IOS only**. Other vendors can be backed up and diffed but not restored.
 - Redaction covers Cisco IOS and MikroTik RouterOS only. For the other vendors, Tidemark **refuses to back up** when `store_raw` is off, rather than store secrets it cannot hide.

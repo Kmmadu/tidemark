@@ -14,6 +14,12 @@ def _offscreen(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _private_config_home(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """Keep schedule files away from the real ~/.config/systemd."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-config")))
+
+
+@pytest.fixture(autouse=True)
 def _cleanup_widgets() -> Iterator[None]:
     yield
     from PySide6.QtWidgets import QApplication

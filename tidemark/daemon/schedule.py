@@ -18,6 +18,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 UNIT_NAME = "tidemark-backup"
@@ -149,15 +150,33 @@ def remove(*, directory: Path | None = None, run: Runner = _default_runner) -> b
     return True
 
 
+def read_time(*, directory: Path | None = None) -> str | None:
+    """The ``HH:MM`` a timer is installed for, or None. Reads the file only."""
+    timer = (directory or unit_dir()) / TIMER_FILE
+    try:
+        text = timer.read_text("utf-8")
+    except OSError:
+        return None
+    m = re.search(r"^OnCalendar=\*-\*-\* (\d\d:\d\d):00$", text, re.M)
+    return m.group(1) if m else None
+
+
+def next_occurrence(hhmm: str, now: datetime | None = None) -> datetime:
+    """The next local date and time at which ``hhmm`` happens."""
+    now = now or datetime.now()
+    hour, minute = (int(part) for part in hhmm.split(":"))
+    candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate <= now:
+        candidate += timedelta(days=1)
+    return candidate
+
+
 def status(*, directory: Path | None = None, run: Runner = _default_runner) -> ScheduleStatus:
     target = directory or unit_dir()
     timer = target / TIMER_FILE
     if not timer.exists():
         return ScheduleStatus(installed=False)
-    when = None
-    m = re.search(r"^OnCalendar=\*-\*-\* (\d\d:\d\d):00$", timer.read_text("utf-8"), re.M)
-    if m:
-        when = m.group(1)
+    when = read_time(directory=target)
     enabled = _systemctl(run, "is-enabled", TIMER_FILE).returncode == 0
     next_run = None
     listing = _systemctl(run, "list-timers", TIMER_FILE, "--no-legend")

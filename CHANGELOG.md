@@ -3,6 +3,7 @@
 ## Unreleased
 
 Added
+- Settings page: an Automatic backups section with an on/off switch and a time of day. The Dashboard shows the schedule and the next backup. Not available in demo mode, or while credentials are in the encrypted file.
 - `tidemark schedule install --time HH:MM | remove | status`: a daily backup through a systemd user timer. A missed run happens at the next start.
 - `tidemark backup --all --unattended`: never prompts; uses the system keyring, or the encrypted file only through `TIDEMARK_PASSPHRASE_FILE`. The plain `TIDEMARK_PASSPHRASE` variable is ignored in this mode.
 

@@ -94,7 +94,7 @@ class MainWindow(QMainWindow):
             unlocker=self.ensure_unlocked, demo=demo,
         )
         self._settings = SettingsPage(
-            db, paths, store=store, unlocker=self.ensure_unlocked,
+            db, paths, store=store, unlocker=self.ensure_unlocked, demo=demo,
         )
         for page in (self._dashboard, self._devices, self._history, self._settings):
             self._stack.addWidget(page)

@@ -411,3 +411,123 @@ def test_health_sub_label_is_grammatical_for_one_and_many(db, qtbot) -> None:
     _run(db, b, RunStatus.SUCCESS)
     page.refresh()
     assert page._health_card._sub.text() == "all 2 devices backed up"  # noqa: SLF001
+
+
+# ── Automatic backups ──────────────────────────────────────────────────────
+
+from PySide6.QtCore import QTime  # noqa: E402
+
+from tidemark.daemon import schedule as schedule_mod  # noqa: E402
+
+
+class _FakeSystemd:
+    """Stands in for systemctl; install/remove then really write the unit files."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd: list[str]):
+        import subprocess
+        self.calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+def _write_timer(hhmm: str) -> None:
+    target = schedule_mod.unit_dir()
+    target.mkdir(parents=True, exist_ok=True)
+    (target / schedule_mod.SERVICE_FILE).write_text(schedule_mod.service_text("/py"))
+    (target / schedule_mod.TIMER_FILE).write_text(schedule_mod.timer_text(hhmm))
+
+
+@pytest.fixture
+def fake_systemd(monkeypatch) -> _FakeSystemd:
+    fake = _FakeSystemd()
+    real_install, real_remove = schedule_mod.install, schedule_mod.remove
+    monkeypatch.setattr(
+        schedule_mod, "install", lambda t, **kw: real_install(t, run=fake, python="/py", **kw))
+    monkeypatch.setattr(schedule_mod, "remove", lambda **kw: real_remove(run=fake, **kw))
+    return fake
+
+
+def test_settings_schedule_starts_off(db, tmp_path, qtbot) -> None:
+    page = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(page)
+    assert not page._sched_check.isChecked()
+    assert "Off" in page._sched_status.text()
+    assert page._sched_check.isEnabled() and page._sched_apply.isEnabled()
+    assert not page._sched_warning.isVisibleTo(page)
+
+
+def test_settings_turn_on_installs_timer_and_shows_next_run(
+    db, tmp_path, qtbot, fake_systemd,
+) -> None:
+    page = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(page)
+    page._sched_check.setChecked(True)
+    page._sched_time.setTime(QTime(3, 15))
+    page._sched_apply.click()
+    assert schedule_mod.read_time() == "03:15"
+    assert "Every day at 03:15" in page._sched_status.text()
+    assert "Next backup" in page._sched_status.text()
+    assert ["systemctl", "--user", "enable", "--now", schedule_mod.TIMER_FILE] in fake_systemd.calls
+    # A new page picks the saved schedule up.
+    again = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(again)
+    assert again._sched_check.isChecked()
+    assert again._sched_time.time().toString("HH:mm") == "03:15"
+
+
+def test_settings_turn_off_removes_timer(db, tmp_path, qtbot, fake_systemd) -> None:
+    _write_timer("04:00")
+    page = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(page)
+    assert page._sched_check.isChecked()
+    page._sched_check.setChecked(False)
+    page._sched_apply.click()
+    assert schedule_mod.read_time() is None
+    assert "Off" in page._sched_status.text()
+
+
+def test_settings_schedule_error_is_shown_plainly(db, tmp_path, qtbot, monkeypatch) -> None:
+    def boom(*_a, **_k):
+        raise schedule_mod.ScheduleError("systemctl was not found.")
+    monkeypatch.setattr(schedule_mod, "install", boom)
+    page = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(page)
+    page.show()
+    page._sched_check.setChecked(True)
+    page._sched_apply.click()
+    assert page._sched_error.isVisible()
+    assert "systemctl was not found" in page._sched_error.text()
+
+
+def test_settings_schedule_blocked_for_encrypted_file_store(db, tmp_path, qtbot) -> None:
+    from tidemark.store.credentials import CredentialStoreFactory
+    paths = _paths(tmp_path)
+    CredentialStoreFactory(paths.config_dir, db).set_backend("file")
+    page = SettingsPage(db, paths)
+    qtbot.addWidget(page)
+    page.show()
+    assert page._sched_warning.isVisible()
+    assert "keyring" in page._sched_warning.text()
+    assert not page._sched_check.isEnabled()
+    assert not page._sched_apply.isEnabled()
+
+
+def test_settings_schedule_unavailable_in_demo(db, tmp_path, qtbot) -> None:
+    page = SettingsPage(db, _paths(tmp_path), demo=True)
+    qtbot.addWidget(page)
+    assert not page._sched_apply.isEnabled()
+    assert "Demo mode" in page._sched_status.text()
+
+
+def test_dashboard_banner_shows_schedule(db, qtbot, fake_systemd) -> None:
+    page = DashboardPage(db, runner=None)
+    qtbot.addWidget(page)
+    page.show()
+    page.refresh()
+    assert "turn on daily backups in Settings" in page._banner.text()
+    _write_timer("05:30")
+    page.refresh()
+    assert "every day at 05:30" in page._banner.text()
+    assert page._banner.isVisible()
