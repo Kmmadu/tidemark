@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QDialog,
@@ -20,12 +20,13 @@ from PySide6.QtWidgets import (
 )
 
 from tidemark.core.engine import BackupRunner
-from tidemark.core.models import Device
+from tidemark.core.models import Device, RunStatus
 from tidemark.gui.dialogs.device_edit import DeviceEditDialog
 from tidemark.gui.dialogs.import_yaml import ImportYamlDialog
 from tidemark.gui.icons import bind_icon, themed_icon
 from tidemark.gui.models.device_model import DeviceInventoryModel
 from tidemark.gui.unlock import RetryOnce, Unlocker, guarded, park_worker
+from tidemark.gui.widgets.badge import Notice
 from tidemark.gui.widgets.page_header import EmptyState, PageHeader
 from tidemark.gui.widgets.stat_card import StatCard
 from tidemark.gui.widgets.table import PillDelegate, TidemarkTable, ToggleDelegate
@@ -102,6 +103,11 @@ class DevicesPage(QWidget):
         for c in (self._total_card, self._enabled_card, self._failed_card):
             cards.addWidget(c)
 
+        self._result_notice = Notice("info")
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.timeout.connect(lambda: self._result_notice.setVisible(False))
+
         # Inventory panel: search, import, bulk backup, table or empty state.
         self._search = QLineEdit()
         self._search.setPlaceholderText("Filter by name or host…")
@@ -164,6 +170,7 @@ class DevicesPage(QWidget):
         layout.setSpacing(24)
         layout.addWidget(header)
         layout.addLayout(cards)
+        layout.addWidget(self._result_notice)
         layout.addWidget(panel, 1)
 
         self.refresh()
@@ -395,8 +402,23 @@ class DevicesPage(QWidget):
         worker.run_one()
         self.started_backup.emit()
 
-    def _on_backup_finished_one(self, _result) -> None:  # noqa: ANN001
+    def _on_backup_finished_one(self, result) -> None:  # noqa: ANN001
         self.refresh()
+        name = self._backup_device.name if self._backup_device else "Device"
+        status = getattr(result, "status", None)
+        if status is RunStatus.UNCHANGED:
+            self._announce(
+                f"{name}: checked, no change since the last backup. "
+                "No new snapshot was needed.", "info")
+        elif status is RunStatus.SUCCESS:
+            self._announce(f"{name}: backed up. A new snapshot was saved.", "success")
+
+    def _announce(self, text: str, kind: str) -> None:
+        """Show a result line under the summary cards; it hides itself."""
+        self._result_notice.set_kind(kind)
+        self._result_notice.setText(text)
+        self._result_notice.setVisible(True)
+        self._notice_timer.start(10_000)
 
     def _on_backup_failed(self, msg: str) -> None:
         QMessageBox.warning(self, "Backup failed", msg)

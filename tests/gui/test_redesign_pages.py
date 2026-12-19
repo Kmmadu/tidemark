@@ -382,3 +382,21 @@ def test_add_dialog_reports_a_taken_name_in_plain_words(db, qtbot, monkeypatch) 
     assert shown and shown[0][0] == "Name already used"
     assert "already exists" in shown[0][1]
     assert "UNIQUE" not in shown[0][1]
+
+
+def test_backup_result_is_announced_so_unchanged_is_visible(db, qtbot) -> None:
+    from types import SimpleNamespace
+
+    dev = _device(db, "chr-lab")
+    page = _devices_page(db, qtbot)
+    page._backup_device = dev  # noqa: SLF001
+    assert not page._result_notice.isVisibleTo(page)  # noqa: SLF001
+
+    page._on_backup_finished_one(SimpleNamespace(status=RunStatus.UNCHANGED))  # noqa: SLF001
+    notice = page._result_notice  # noqa: SLF001
+    assert notice.isVisibleTo(page)
+    assert "no change" in notice.text()
+    assert "chr-lab" in notice.text()
+
+    page._on_backup_finished_one(SimpleNamespace(status=RunStatus.SUCCESS))  # noqa: SLF001
+    assert "new snapshot" in notice.text()
