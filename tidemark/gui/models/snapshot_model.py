@@ -5,6 +5,8 @@ from __future__ import annotations
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
 from tidemark.core.models import Snapshot
+from tidemark.gui.models.roles import PILLS_ROLE
+from tidemark.gui.widgets.badge import snapshot_pills
 
 
 class SnapshotTableModel(QAbstractTableModel):
@@ -43,4 +45,6 @@ class SnapshotTableModel(QAbstractTableModel):
                 str(s.id), s.taken_at_utc.isoformat().replace("T", " ")[:19],
                 s.sha256[:12], s.kind, str(s.size),
             ][col]
+        if role == PILLS_ROLE and col == 3:
+            return snapshot_pills(s.kind, s.is_redacted)
         return None

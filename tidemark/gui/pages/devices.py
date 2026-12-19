@@ -1,17 +1,20 @@
-"""Devices page: table, add/edit dialog, per-row Backup now, Test connection."""
+"""Devices page: summary cards, inventory table, per-row actions."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
-    QTableView,
+    QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -20,8 +23,12 @@ from tidemark.core.engine import BackupRunner
 from tidemark.core.models import Device
 from tidemark.gui.dialogs.device_edit import DeviceEditDialog
 from tidemark.gui.dialogs.import_yaml import ImportYamlDialog
-from tidemark.gui.models.device_model import DeviceTableModel
+from tidemark.gui.icons import bind_icon, themed_icon
+from tidemark.gui.models.device_model import DeviceInventoryModel
 from tidemark.gui.unlock import RetryOnce, Unlocker, guarded, park_worker
+from tidemark.gui.widgets.page_header import EmptyState, PageHeader
+from tidemark.gui.widgets.stat_card import StatCard
+from tidemark.gui.widgets.table import PillDelegate, TidemarkTable, ToggleDelegate
 from tidemark.gui.workers.backup_worker import BackupWorker
 from tidemark.store.db import Database
 from tidemark.store.repositories import (
@@ -31,8 +38,25 @@ from tidemark.store.repositories import (
 )
 
 
+def style_menu(menu: QMenu) -> QMenu:
+    """Rounded popup: needs a frameless, translucent window to avoid square corners."""
+    menu.setWindowFlags(
+        menu.windowFlags() | Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.NoDropShadowWindowHint
+    )
+    menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    return menu
+
+
+# Fixed column widths (Name and Host share what is left) and their minimums.
+_FIXED_WIDTHS = {2: 64, 3: 146, 4: 100, 5: 142, 6: 108, 7: 52}
+_MIN_NAME = 170
+_MIN_HOST = 130
+
+
 class DevicesPage(QWidget):
     started_backup = Signal()
+    request_backup_all = Signal()
 
     def __init__(
         self,
@@ -55,68 +79,213 @@ class DevicesPage(QWidget):
         self._test_guard: RetryOnce | None = None
         self._backup_device: Device | None = None
         self._test_device: Device | None = None
+        self._backup_busy = False
+        self._test_busy = False
+        self._port_hidden = True
 
-        title = QLabel("Devices")
-        title.setObjectName("title")
+        self._add_btn = QPushButton("Add device")
+        self._add_btn.setObjectName("primary")
+        bind_icon(self._add_btn, "plus", "on_accent", 18)
+        self._add_btn.clicked.connect(self._on_add)
+        header = PageHeader(
+            "Devices",
+            "The routers and switches Tidemark backs up. Add a device, or "
+            "import several at once.",
+            [self._add_btn],
+        )
 
+        self._total_card = StatCard("Total devices", "in the inventory", "devices")
+        self._enabled_card = StatCard("Enabled", "included in Backup all", "play")
+        self._failed_card = StatCard("Backup failures", "latest run failed", "alert")
+        cards = QHBoxLayout()
+        cards.setSpacing(16)
+        for c in (self._total_card, self._enabled_card, self._failed_card):
+            cards.addWidget(c)
+
+        # Inventory panel: search, import, bulk backup, table or empty state.
         self._search = QLineEdit()
         self._search.setPlaceholderText("Filter by name or host…")
+        self._search.setClearButtonEnabled(True)
+        self._search.setMinimumWidth(140)
+        self._search.setMaximumWidth(320)
+        self._search.addAction(
+            themed_icon("search", "muted", 16), QLineEdit.ActionPosition.LeadingPosition)
+        self._search.setAccessibleName("Filter devices")
         self._search.textChanged.connect(self._on_filter)
 
-        self._add_btn = QPushButton("+ Add device")
-        self._add_btn.setObjectName("primary")
-        self._add_btn.clicked.connect(self._on_add)
-        self._edit_btn = QPushButton("Edit")
-        self._edit_btn.clicked.connect(self._on_edit)
-        self._remove_btn = QPushButton("Remove")
-        self._remove_btn.clicked.connect(self._on_remove)
-        self._backup_btn = QPushButton("Backup now")
-        self._backup_btn.clicked.connect(self._on_backup)
-        self._test_btn = QPushButton("Test connection")
-        self._test_btn.clicked.connect(self._on_test)
         self._import_btn = QPushButton("Import YAML…")
+        bind_icon(self._import_btn, "import", "text", 18)
         self._import_btn.clicked.connect(self._on_import)
+        self._backup_all_btn = QPushButton("Backup all")
+        bind_icon(self._backup_all_btn, "backup", "text", 18)
+        self._backup_all_btn.clicked.connect(self.request_backup_all)
 
-        toolbar = QHBoxLayout()
-        toolbar.addWidget(self._add_btn)
-        toolbar.addWidget(self._edit_btn)
-        toolbar.addWidget(self._remove_btn)
-        toolbar.addWidget(self._backup_btn)
-        toolbar.addWidget(self._test_btn)
-        toolbar.addWidget(self._import_btn)
-        toolbar.addStretch(1)
-        toolbar.addWidget(self._search, 2)
+        self._count_label = QLabel("Inventory")
+        self._count_label.setObjectName("sectionTitle")
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(self._count_label)
+        bar.addStretch(1)
+        bar.addWidget(self._search)
+        bar.addWidget(self._import_btn)
+        bar.addWidget(self._backup_all_btn)
 
-        self._table = QTableView()
-        self._table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+        self._table = TidemarkTable()
         self._table.doubleClicked.connect(lambda _i: self._on_edit())
-        self._table.setAlternatingRowColors(True)
-        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._table.customContextMenuRequested.connect(self._on_context_menu)
+        self._table.setItemDelegateForColumn(
+            DeviceInventoryModel.ENABLED_COL, ToggleDelegate(self._table))
+        self._table.setItemDelegateForColumn(6, PillDelegate(self._table))
+        self._table.setAccessibleName("Device inventory")
+
+        self._empty = EmptyState("devices")
+        self._empty.action_clicked.connect(self._on_add)
+
+        self._stack = QStackedWidget()
+        self._stack.addWidget(self._table)
+        self._stack.addWidget(self._empty)
+
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel_lay = QVBoxLayout(panel)
+        panel_lay.setContentsMargins(20, 16, 20, 8)
+        panel_lay.setSpacing(12)
+        panel_lay.addLayout(bar)
+        panel_lay.addWidget(self._stack, 1)
 
         self._last_runs: dict[int, str] = {}
-        self._model = DeviceTableModel(DeviceRepo(self._db), self._last_runs)
+        self._last_status: dict[int, str] = {}
+        self._model = DeviceInventoryModel(DeviceRepo(self._db), self._last_runs)
         self._table.setModel(self._model)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.addWidget(title)
-        layout.addLayout(toolbar)
-        layout.addWidget(self._table, 1)
+        layout.setContentsMargins(32, 28, 32, 28)
+        layout.setSpacing(24)
+        layout.addWidget(header)
+        layout.addLayout(cards)
+        layout.addWidget(panel, 1)
 
         self.refresh()
 
     def refresh(self) -> None:
         run_repo = RunRepo(self._db)
+        devices = DeviceRepo(self._db).list()
         last: dict[int, str] = {}
-        for d in DeviceRepo(self._db).list():
+        status: dict[int, str] = {}
+        for d in devices:
             r = run_repo.latest_for_device(d.id or 0)
             if r is not None:
                 last[d.id or 0] = r.started_at_utc.isoformat().replace("T", " ")[:16]
+                status[d.id or 0] = r.status.value
         self._last_runs = last
-        self._model = DeviceTableModel(DeviceRepo(self._db), last)
+        self._last_status = status
+        self._model = DeviceInventoryModel(DeviceRepo(self._db), last, status)
         self._table.setModel(self._model)
+        self._table.set_columns({
+            0: "stretch", 1: "stretch", **_FIXED_WIDTHS,
+        })
+        # Port is shown only when some device uses something other than 22.
+        self._port_hidden = all(d.port == 22 for d in devices)
+        self._fit_columns()
+        self._install_row_actions()
+        self._update_summary(devices, status)
         self._on_filter(self._search.text())
+
+    def _fit_columns(self) -> None:
+        """Drop the least useful columns (port, profile, last backup) when the
+        table is too narrow to give Name and Host readable room."""
+        width = self._table.viewport().width()
+        hidden = {2} if self._port_hidden else set()
+
+        def needed() -> int:
+            fixed = sum(w for c, w in _FIXED_WIDTHS.items() if c not in hidden)
+            return fixed + _MIN_NAME + _MIN_HOST
+
+        for col in (2, 3, 5):
+            if needed() <= width:
+                break
+            hidden.add(col)
+        for col in (2, 3, 5):
+            self._table.setColumnHidden(col, col in hidden)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802, ANN001 - Qt override
+        super().resizeEvent(event)
+        if hasattr(self, "_port_hidden"):
+            self._fit_columns()
+
+    def _update_summary(self, devices: list[Device], status: dict[int, str]) -> None:
+        failures = sum(1 for d in devices if status.get(d.id or 0) == "failed")
+        self._total_card.set_value(str(len(devices)))
+        self._enabled_card.set_value(str(sum(1 for d in devices if d.enabled)))
+        self._failed_card.set_value(str(failures))
+        self._failed_card.set_tone("danger" if failures else None)
+        self._failed_card.set_sub(
+            "latest run failed" if failures else "no device has a failed latest run")
+        self._count_label.setText(
+            "Inventory" if not devices else f"Inventory · {len(devices)}")
+
+    # ── per-row action menu ──────────────────────────────────────────────
+
+    def _install_row_actions(self) -> None:
+        for row in range(self._model.rowCount()):
+            name = self._model.device_at(row).name
+            button = QToolButton()
+            button.setObjectName("rowAction")
+            bind_icon(button, "more", "muted", 20)
+            button.setToolTip("Actions")
+            button.setAccessibleName(f"Actions for {name}")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = style_menu(QMenu(button))
+            menu.aboutToShow.connect(
+                lambda r=row, m=menu: self._prepare_menu(m, r))
+            button.setMenu(menu)
+            cell = QWidget()
+            lay = QHBoxLayout(cell)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.addWidget(button, 0, Qt.AlignmentFlag.AlignCenter)
+            self._table.setIndexWidget(
+                self._model.index(row, DeviceInventoryModel.ACTIONS_COL), cell)
+
+    def _prepare_menu(self, menu: QMenu, row: int) -> None:
+        """Select the row, then (re)build the menu so every action works on it."""
+        self._table.selectRow(row)
+        menu.clear()
+        device = self._model.device_at(row)
+        edit = menu.addAction(themed_icon("edit"), "Edit")
+        edit.triggered.connect(self._on_edit)
+        test = menu.addAction(themed_icon("pulse"), "Test connection")
+        test.setEnabled(not self._test_busy)
+        test.triggered.connect(self._on_test)
+        backup = menu.addAction(themed_icon("backup"), "Backup now")
+        backup.setEnabled(not self._backup_busy)
+        backup.triggered.connect(self._on_backup)
+        menu.addSeparator()
+        toggle = menu.addAction(
+            themed_icon("pause" if device.enabled else "play"),
+            "Disable" if device.enabled else "Enable")
+        toggle.triggered.connect(self._on_toggle_enabled)
+        remove = menu.addAction(themed_icon("trash", "danger"), "Remove…")
+        remove.triggered.connect(self._on_remove)
+
+    def _on_context_menu(self, pos: QPoint) -> None:
+        row = self._table.rowAt(pos.y())
+        if row < 0:
+            return
+        menu = style_menu(QMenu(self))
+        self._prepare_menu(menu, row)
+        menu.exec(self._table.viewport().mapToGlobal(pos))
+
+    def _on_toggle_enabled(self) -> None:
+        device = self._selected_device()
+        if device is None:
+            return
+        row = self._table.selectionModel().selectedRows()[0].row()
+        index = self._model.index(row, DeviceInventoryModel.ENABLED_COL)
+        new = Qt.CheckState.Unchecked if device.enabled else Qt.CheckState.Checked
+        self._model.setData(index, new, Qt.ItemDataRole.CheckStateRole)
+        self.refresh()
 
     def _selected_device(self) -> Device | None:
         sel = self._table.selectionModel().selectedRows() if self._table.selectionModel() else []
@@ -130,10 +299,27 @@ class DevicesPage(QWidget):
 
     def _on_filter(self, text: str) -> None:
         text = text.strip().lower()
+        shown = 0
         for row in range(self._model.rowCount()):
             d = self._model.device_at(row)
-            hidden = text and (text not in d.name.lower() and text not in d.host.lower())
-            self._table.setRowHidden(row, bool(hidden))
+            hidden = bool(text) and (text not in d.name.lower() and text not in d.host.lower())
+            self._table.setRowHidden(row, hidden)
+            shown += 0 if hidden else 1
+        total = self._model.rowCount()
+        if total == 0:
+            self._empty.set_content(
+                "No devices yet",
+                "Add your first router or switch, or import a YAML inventory. "
+                "Tidemark backs up its configuration over SSH.",
+                "Add device",
+            )
+            self._stack.setCurrentWidget(self._empty)
+        elif shown == 0:
+            self._empty.set_content(
+                "No matching devices", f"Nothing matches \u201c{text}\u201d. Try a shorter name or host.")
+            self._stack.setCurrentWidget(self._empty)
+        else:
+            self._stack.setCurrentWidget(self._table)
 
     def _on_add(self) -> None:
         dlg = DeviceEditDialog(self._db, None, self)
@@ -183,7 +369,7 @@ class DevicesPage(QWidget):
         device = self._selected_device()
         if device is None:
             return
-        self._backup_btn.setEnabled(False)
+        self._backup_busy = True
         self._backup_device = device
         self._backup_guard = RetryOnce()
         self._attempt_backup()
@@ -227,7 +413,7 @@ class DevicesPage(QWidget):
 
         self._backup_guard = None
         self._backup_device = None
-        self._backup_btn.setEnabled(True)
+        self._backup_busy = False
         QMessageBox.warning(
             self, "Backup cancelled",
             "the credential store is locked. Nothing was backed up.",
@@ -237,7 +423,7 @@ class DevicesPage(QWidget):
         self._backup_worker = None
         self._backup_guard = None
         self._backup_device = None
-        self._backup_btn.setEnabled(True)
+        self._backup_busy = False
 
     # ── Test connection: guarded wiring ──────────────────────────────────
 
@@ -245,7 +431,7 @@ class DevicesPage(QWidget):
         device = self._selected_device()
         if device is None:
             return
-        self._test_btn.setEnabled(False)
+        self._test_busy = True
         self._test_device = device
         self._test_guard = RetryOnce()
         self._attempt_test()
@@ -294,7 +480,7 @@ class DevicesPage(QWidget):
 
         self._test_guard = None
         self._test_device = None
-        self._test_btn.setEnabled(True)
+        self._test_busy = False
         # Cancelled, not failed: distinct message.
         QMessageBox.warning(
             self, "Test cancelled",
@@ -305,7 +491,7 @@ class DevicesPage(QWidget):
         self._test_worker = None
         self._test_guard = None
         self._test_device = None
-        self._test_btn.setEnabled(True)
+        self._test_busy = False
 
     def _on_import(self) -> None:
         dlg = ImportYamlDialog(self._db, self)

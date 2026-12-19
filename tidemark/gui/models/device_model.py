@@ -9,6 +9,8 @@ from __future__ import annotations
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
 from tidemark.core.models import Device
+from tidemark.gui.models.roles import PILLS_ROLE
+from tidemark.gui.widgets.badge import run_status_pill
 from tidemark.store.repositories import DeviceRepo
 
 
@@ -71,3 +73,45 @@ class DeviceTableModel(QAbstractTableModel):
         self._repo.update(device)
         self.dataChanged.emit(index, index, [role])
         return True
+
+
+class DeviceInventoryModel(DeviceTableModel):
+    """The Devices page's model: the base columns plus a last-result badge and a
+    trailing column that hosts each row's action menu. The base model keeps its
+    six-column contract."""
+
+    HEADERS = [*DeviceTableModel.HEADERS, "Last result", ""]
+    ENABLED_COL = 4
+    RESULT_COL = 6
+    ACTIONS_COL = 7
+
+    def __init__(
+        self,
+        repo: DeviceRepo,
+        last_backup: dict[int, str],
+        last_status: dict[int, str] | None = None,
+    ) -> None:
+        super().__init__(repo, last_backup)
+        self._status = last_status or {}
+
+    def _result(self, device: Device) -> tuple[str, str]:
+        return run_status_pill(self._status.get(device.id or 0))
+
+    def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
+        if not index.isValid():
+            return None
+        device = self._devices[index.row()]
+        col = index.column()
+        if col == self.RESULT_COL:
+            if role == Qt.ItemDataRole.DisplayRole:
+                return self._result(device)[0]
+            if role == PILLS_ROLE:
+                return [self._result(device)]
+            return None
+        if col == self.ACTIONS_COL:
+            return None
+        if role == PILLS_ROLE and col == self.ENABLED_COL:
+            return [("Enabled", "success")] if device.enabled else [("Paused", "neutral")]
+        if role == Qt.ItemDataRole.ToolTipRole and col in (0, 1):
+            return (device.name, device.host)[col]
+        return super().data(index, role)

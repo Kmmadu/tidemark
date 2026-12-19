@@ -5,6 +5,8 @@ from __future__ import annotations
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
 from tidemark.core.models import BackupRun
+from tidemark.gui.models.roles import PILLS_ROLE
+from tidemark.gui.widgets.badge import run_status_pill
 
 
 class RunTableModel(QAbstractTableModel):
@@ -41,4 +43,8 @@ class RunTableModel(QAbstractTableModel):
                 return run.snapshot_id
             if col == 4:
                 return (run.error or "")[:80]
+        if role == Qt.ItemDataRole.ToolTipRole and col in (0, 4):
+            return name if col == 0 else (run.error or "")
+        if role == PILLS_ROLE and col == 2:
+            return [run_status_pill(run.status.value)]
         return None

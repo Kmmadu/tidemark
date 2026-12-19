@@ -141,6 +141,8 @@ class CredentialsDialog(QDialog):
         buttons.accepted.connect(self.accept)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 20)
+        layout.setSpacing(16)
         layout.addWidget(backend_group)
         layout.addWidget(refs_group)
         layout.addWidget(buttons)

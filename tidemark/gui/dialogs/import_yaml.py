@@ -45,6 +45,8 @@ class ImportYamlDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 20)
+        layout.setSpacing(12)
         layout.addLayout(path_row)
         layout.addWidget(buttons)
 

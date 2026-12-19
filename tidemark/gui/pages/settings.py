@@ -1,4 +1,4 @@
-"""Settings page."""
+"""Settings page: related options grouped into sections."""
 
 from __future__ import annotations
 
@@ -8,23 +8,75 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from tidemark.gui.dialogs.credentials import CredentialsDialog
+from tidemark.gui.icons import bind_icon
 from tidemark.gui.unlock import Unlocker
+from tidemark.gui.widgets.page_header import PageHeader
 from tidemark.store.db import Database
 from tidemark.store.paths import Paths
 from tidemark.store.repositories import SettingsRepo
 
 TIMEZONES = ["System", "UTC"]
+REPOSITORY_URL = "https://github.com/Kmmadu/tidemark"
+MAX_CONTENT_WIDTH = 760
+
+
+class Section(QFrame):
+    """A titled panel holding label / description / control rows."""
+
+    def __init__(self, title: str, description: str = "") -> None:
+        super().__init__()
+        self.setObjectName("panel")
+        heading = QLabel(title)
+        heading.setObjectName("sectionTitle")
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(24, 20, 24, 12)
+        self._lay.setSpacing(0)
+        self._lay.addWidget(heading)
+        if description:
+            sub = QLabel(description)
+            sub.setObjectName("muted")
+            sub.setWordWrap(True)
+            self._lay.addSpacing(4)
+            self._lay.addWidget(sub)
+        self._lay.addSpacing(8)
+
+    def add_row(
+        self, label: str, control: QWidget | None, description: str = "", *, last: bool = False
+    ) -> None:
+        if self._lay.count() > 0 and not getattr(self, "_first_row", True):
+            rule = QFrame()
+            rule.setObjectName("rule")
+            self._lay.addWidget(rule)
+        self._first_row = False
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        name = QLabel(label)
+        name.setWordWrap(True)
+        text.addWidget(name)
+        if description:
+            hint = QLabel(description)
+            hint.setObjectName("muted")
+            hint.setWordWrap(True)
+            text.addWidget(hint)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 14, 0, 14)
+        row.setSpacing(24)
+        row.addLayout(text, 1)
+        if control is not None:
+            row.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._lay.addLayout(row)
 
 
 class SettingsPage(QWidget):
@@ -43,68 +95,100 @@ class SettingsPage(QWidget):
         self._unlocker = unlocker
         self._settings = SettingsRepo(db)
 
-        title = QLabel("Settings")
-        title.setObjectName("title")
-
-        # Credentials group
-        creds_group = QGroupBox("Credentials")
-        creds_form = QFormLayout(creds_group)
-        self._backend_label = QLabel()
         self._manage_btn = QPushButton("Manage credentials…")
+        self._manage_btn.setObjectName("primary")
+        bind_icon(self._manage_btn, "key", "on_accent", 18)
         self._manage_btn.clicked.connect(self._on_manage_credentials)
-        row = QHBoxLayout()
-        row.addWidget(self._backend_label, 1)
-        row.addWidget(self._manage_btn)
-        creds_form.addRow("Backend:", row)
+        header = PageHeader(
+            "Settings",
+            "Credentials, storage and display. Changes save as you make them.",
+            [self._manage_btn],
+        )
 
-        # Storage group
-        storage_group = QGroupBox("Storage")
-        storage_form = QFormLayout(storage_group)
-        self._raw_check = QCheckBox(
-            "store_raw — save normalised text with secrets intact "
-            "(restore available; changes that only touch a secret are not detected)")
+        # Credentials
+        creds = Section("Credentials", "How Tidemark signs in to your devices.")
+        self._backend_label = QLabel()
+        self._backend_label.setObjectName("muted")
+        creds.add_row("Storage backend", self._backend_label,
+                      "Passwords are never written to the config repository or the logs.")
+
+        # Storage
+        storage = Section("Storage", "What Tidemark keeps on this computer.")
+        self._raw_check = QCheckBox("On")
+        self._raw_check.setAccessibleName("store_raw: keep secrets in stored snapshots")
         self._store_raw_value = (
             (self._settings.get("store_raw") or "true").lower() == "true"
         )
         self._raw_check.setChecked(self._store_raw_value)
         self._raw_check.stateChanged.connect(self._on_raw_changed)
-        storage_form.addRow(self._raw_check)
-
+        storage.add_row(
+            "Store secrets in snapshots (store_raw)", self._raw_check,
+            "On: snapshots keep secrets intact so they can be restored; a change "
+            "that only touches a secret is not detected. Off: secrets are replaced "
+            "by <<TIDEMARK-REDACTED>> and those snapshots cannot be restored.",
+        )
         data_label = QLabel(str(paths.data_dir))
+        data_label.setObjectName("muted")
+        data_label.setWordWrap(True)
         data_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        open_btn = QPushButton("Open in file manager")
+        open_btn = QPushButton("Open folder")
+        bind_icon(open_btn, "folder", "text", 18)
         open_btn.clicked.connect(self._open_data_dir)
-        data_row = QHBoxLayout()
-        data_row.addWidget(data_label, 1)
-        data_row.addWidget(open_btn)
-        storage_form.addRow("Data directory:", data_row)
+        storage.add_row("Data directory", open_btn, "")
+        storage._lay.addWidget(data_label)
+        storage._lay.addSpacing(12)
 
-        # Display group
-        display_group = QGroupBox("Display")
-        display_form = QFormLayout(display_group)
+        # Display
+        display = Section("Display")
         self._tz_combo = QComboBox()
         self._tz_combo.addItems(TIMEZONES)
+        self._tz_combo.setAccessibleName("Timezone")
         saved_tz = self._settings.get("display.timezone") or "System"
         if saved_tz in TIMEZONES:
             self._tz_combo.setCurrentText(saved_tz)
         self._tz_combo.currentTextChanged.connect(self._on_tz_changed)
-        display_form.addRow("Timezone:", self._tz_combo)
+        display.add_row("Timezone", self._tz_combo, "Used when showing backup times.")
+        display.add_row(
+            "Appearance", QLabel("Follows your system"),
+            "Tidemark switches between light and dark with your desktop setting.")
 
-        # About group
-        about_group = QGroupBox("About")
-        about_form = QFormLayout(about_group)
+        # About
+        about = Section("About")
         from tidemark import __version__
-        about_form.addRow("Version:", QLabel(__version__))
-        about_form.addRow("Repository:", QLabel("github.com/Kmmadu/AutoConfigBackup"))
+        about.add_row("Version", QLabel(__version__))
+        link = QLabel(f'<a href="{REPOSITORY_URL}">github.com/Kmmadu/tidemark</a>')
+        link.setOpenExternalLinks(True)
+        link.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+        self._repo_link = link
+        about.add_row("Repository", link)
+
+        column = QWidget()
+        column.setMaximumWidth(MAX_CONTENT_WIDTH)
+        column.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        col_lay = QVBoxLayout(column)
+        col_lay.setContentsMargins(0, 0, 12, 0)
+        col_lay.setSpacing(16)
+        for section in (creds, storage, display, about):
+            col_lay.addWidget(section)
+        col_lay.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        holder = QWidget()
+        holder_lay = QHBoxLayout(holder)
+        holder_lay.setContentsMargins(0, 0, 0, 0)
+        holder_lay.addWidget(column, 1)
+        holder_lay.addStretch(0)
+        scroll.setWidget(holder)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.addWidget(title)
-        layout.addWidget(creds_group)
-        layout.addWidget(storage_group)
-        layout.addWidget(display_group)
-        layout.addWidget(about_group)
-        layout.addStretch(1)
+        layout.setContentsMargins(32, 28, 32, 0)
+        layout.setSpacing(24)
+        layout.addWidget(header)
+        layout.addWidget(scroll, 1)
 
         self.refresh()
 

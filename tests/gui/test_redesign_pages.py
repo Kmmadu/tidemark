@@ -1,0 +1,347 @@
+"""Redesigned pages: summary cards, row actions, empty states, search, badges.
+
+Behaviour is checked through the page objects and the real store layer.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("PySide6")
+
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QMenu, QToolButton  # noqa: E402
+
+from tidemark.core.models import BackupRun, Device, RunStatus, Snapshot  # noqa: E402
+from tidemark.gui.models.roles import PILLS_ROLE  # noqa: E402
+from tidemark.gui.pages.dashboard import DashboardPage  # noqa: E402
+from tidemark.gui.pages.devices import DevicesPage  # noqa: E402
+from tidemark.gui.pages.history import HistoryPage  # noqa: E402
+from tidemark.gui.pages.settings import SettingsPage  # noqa: E402
+from tidemark.store.db import Database, migrate  # noqa: E402
+from tidemark.store.paths import Paths  # noqa: E402
+from tidemark.store.repositories import DeviceRepo, RunRepo, SnapshotRepo  # noqa: E402
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Database:
+    database = Database(tmp_path / "t.db")
+    migrate(database)
+    return database
+
+
+def _device(db: Database, name: str, *, enabled: bool = True, port: int = 22) -> Device:
+    return DeviceRepo(db).add(Device(
+        name=name, host=f"{name}.lab", port=port, profile_id="cisco_ios",
+        credential_ref="default", enabled=enabled,
+    ))
+
+
+def _run(db: Database, device: Device, status: RunStatus, error: str | None = None) -> None:
+    now = datetime.now(UTC)
+    RunRepo(db).add(BackupRun(
+        device_id=device.id or 0, started_at_utc=now, finished_at_utc=now,
+        status=status, error=error,
+    ))
+
+
+def _paths(tmp_path: Path) -> Paths:
+    paths = Paths(
+        config_dir=tmp_path / "cfg", data_dir=tmp_path / "data",
+        state_dir=tmp_path / "state",
+    )
+    paths.ensure_dirs()
+    return paths
+
+
+def _devices_page(db: Database, qtbot, *, show: bool = True) -> DevicesPage:
+    page = DevicesPage(db, runner=object())  # type: ignore[arg-type]
+    qtbot.addWidget(page)
+    if show:  # column fitting depends on the real viewport width
+        page.resize(1180, 700)
+        page.show()
+        qtbot.waitExposed(page)
+    page.refresh()
+    return page
+
+
+# ── Devices ──────────────────────────────────────────────────────────────────
+
+def test_summary_cards_count_total_enabled_and_failures(db, qtbot) -> None:
+    a = _device(db, "a")
+    b = _device(db, "b", enabled=False)
+    _device(db, "c")
+    _run(db, a, RunStatus.FAILED, "boom")
+    _run(db, b, RunStatus.SUCCESS)
+    page = _devices_page(db, qtbot)
+    assert page._total_card.value_text() == "3"  # noqa: SLF001
+    assert page._enabled_card.value_text() == "2"  # noqa: SLF001
+    assert page._failed_card.value_text() == "1"  # noqa: SLF001
+
+
+def test_only_the_latest_run_counts_as_a_failure(db, qtbot) -> None:
+    a = _device(db, "a")
+    _run(db, a, RunStatus.FAILED, "boom")
+    _run(db, a, RunStatus.SUCCESS)
+    page = _devices_page(db, qtbot)
+    assert page._failed_card.value_text() == "0"  # noqa: SLF001
+
+
+def test_no_devices_shows_the_empty_state_with_add_action(db, qtbot) -> None:
+    page = _devices_page(db, qtbot)
+    assert page._stack.currentWidget() is page._empty  # noqa: SLF001
+    assert page._empty.action_button().text() == "Add device"  # noqa: SLF001
+
+
+def test_filter_with_no_match_shows_empty_state_then_recovers(db, qtbot) -> None:
+    _device(db, "core")
+    page = _devices_page(db, qtbot)
+    assert page._stack.currentWidget() is page._table  # noqa: SLF001
+    page._search.setText("zzz")  # noqa: SLF001
+    assert page._stack.currentWidget() is page._empty  # noqa: SLF001
+    page._search.setText("")  # noqa: SLF001
+    assert page._stack.currentWidget() is page._table  # noqa: SLF001
+
+
+def test_port_column_only_shows_when_a_device_uses_a_custom_port(db, qtbot) -> None:
+    _device(db, "a")
+    page = _devices_page(db, qtbot)
+    assert page._table.isColumnHidden(2)  # noqa: SLF001
+    _device(db, "b", port=2222)
+    page.refresh()
+    assert not page._table.isColumnHidden(2)  # noqa: SLF001
+
+
+def _prepared_menu(page: DevicesPage, row: int) -> QMenu:
+    menu = QMenu(page)  # parented: a bare QMenu would take its actions with it
+    page._prepare_menu(menu, row)  # noqa: SLF001
+    return menu
+
+
+def test_row_menu_offers_the_documented_actions(db, qtbot) -> None:
+    _device(db, "a")
+    page = _devices_page(db, qtbot)
+    labels = [a.text() for a in _prepared_menu(page, 0).actions() if not a.isSeparator()]
+    assert labels == ["Edit", "Test connection", "Backup now", "Disable", "Remove…"]
+
+
+def test_row_menu_selects_its_own_row_and_acts_on_it(db, qtbot, monkeypatch) -> None:
+    _device(db, "first")
+    _device(db, "second")
+    page = _devices_page(db, qtbot)
+    called: list[str] = []
+    monkeypatch.setattr(
+        page, "_on_edit",
+        lambda: called.append(page._selected_device().name),  # noqa: SLF001
+    )
+    menu = _prepared_menu(page, 1)
+    next(a for a in menu.actions() if a.text() == "Edit").trigger()
+    assert called == ["second"]
+
+
+def test_row_menu_backup_and_test_dispatch_to_the_existing_handlers(
+    db, qtbot, monkeypatch,
+) -> None:
+    _device(db, "only")
+    page = _devices_page(db, qtbot)
+    seen: list[str] = []
+    monkeypatch.setattr(page, "_on_backup", lambda: seen.append("backup"))
+    monkeypatch.setattr(page, "_on_test", lambda: seen.append("test"))
+    monkeypatch.setattr(page, "_on_remove", lambda: seen.append("remove"))
+    menu = _prepared_menu(page, 0)
+    for label in ("Backup now", "Test connection", "Remove…"):
+        next(a for a in menu.actions() if a.text() == label).trigger()
+    assert seen == ["backup", "test", "remove"]
+
+
+def test_busy_backup_disables_backup_now_in_the_menu(db, qtbot) -> None:
+    _device(db, "a")
+    page = _devices_page(db, qtbot)
+    page._backup_busy = True  # noqa: SLF001
+    backup = next(a for a in _prepared_menu(page, 0).actions() if a.text() == "Backup now")
+    test = next(a for a in _prepared_menu(page, 0).actions() if a.text() == "Test connection")
+    assert not backup.isEnabled()
+    assert test.isEnabled()
+
+
+def test_menu_disable_then_enable_round_trips_through_the_database(db, qtbot) -> None:
+    dev = _device(db, "a")
+    page = _devices_page(db, qtbot)
+    next(a for a in _prepared_menu(page, 0).actions() if a.text() == "Disable").trigger()
+    assert DeviceRepo(db).get_by_id(dev.id or 0).enabled is False
+    labels = [a.text() for a in _prepared_menu(page, 0).actions()]
+    assert "Enable" in labels
+    next(a for a in _prepared_menu(page, 0).actions() if a.text() == "Enable").trigger()
+    assert DeviceRepo(db).get_by_id(dev.id or 0).enabled is True
+
+
+def test_every_row_has_a_keyboard_reachable_actions_button(db, qtbot) -> None:
+    _device(db, "a")
+    _device(db, "b")
+    page = _devices_page(db, qtbot)
+    for row in range(2):
+        cell = page._table.indexWidget(page._model.index(row, 7))  # noqa: SLF001
+        button = cell.findChild(QToolButton)
+        assert button is not None
+        assert button.focusPolicy() & Qt.FocusPolicy.TabFocus
+        assert button.accessibleName().startswith("Actions for ")
+        assert button.menu() is not None
+
+
+def test_clicking_the_enabled_pill_toggles_the_device(db, qtbot) -> None:
+    dev = _device(db, "a")
+    page = _devices_page(db, qtbot)
+    table = page._table  # noqa: SLF001
+    rect = table.visualRect(page._model.index(0, 4))  # noqa: SLF001
+    QTest.mouseClick(
+        table.viewport(), Qt.MouseButton.LeftButton,
+        pos=QPoint(rect.left() + 30, rect.center().y()),
+    )
+    assert DeviceRepo(db).get_by_id(dev.id or 0).enabled is False
+
+
+def test_narrow_table_drops_low_value_columns_first(db, qtbot) -> None:
+    _device(db, "a")
+    page = _devices_page(db, qtbot)
+    assert not page._table.isColumnHidden(3)  # noqa: SLF001
+    page.resize(640, 700)
+    qtbot.waitUntil(lambda: page._table.isColumnHidden(3), timeout=2000)  # noqa: SLF001
+    assert not page._table.isColumnHidden(0)  # noqa: SLF001
+    assert not page._table.isColumnHidden(6)  # noqa: SLF001
+
+
+def test_models_keep_plain_display_text_alongside_badges(db, qtbot) -> None:
+    dev = _device(db, "a")
+    _run(db, dev, RunStatus.FAILED, "x")
+    page = _devices_page(db, qtbot)
+    index = page._model.index(0, 6)  # noqa: SLF001
+    assert index.data(Qt.ItemDataRole.DisplayRole) == "Failed"
+    assert index.data(PILLS_ROLE) == [("Failed", "danger")]
+
+
+# ── Dashboard ────────────────────────────────────────────────────────────────
+
+def _dashboard(db, qtbot) -> DashboardPage:
+    page = DashboardPage(db, runner=object())  # type: ignore[arg-type]
+    qtbot.addWidget(page)
+    page.refresh()
+    return page
+
+
+def test_dashboard_health_reflects_failures_and_gaps(db, qtbot) -> None:
+    page = _dashboard(db, qtbot)
+    assert page._health_card.value_text() == "—"  # noqa: SLF001
+    a = _device(db, "a")
+    b = _device(db, "b")
+    page.refresh()
+    assert page._health_card.value_text() == "Incomplete"  # noqa: SLF001
+    _run(db, a, RunStatus.SUCCESS)
+    _run(db, b, RunStatus.UNCHANGED)
+    page.refresh()
+    assert page._health_card.value_text() == "Healthy"  # noqa: SLF001
+    _run(db, b, RunStatus.FAILED, "nope")
+    page.refresh()
+    assert page._health_card.value_text() == "Needs attention"  # noqa: SLF001
+    assert page._health_bar.counts() == (1, 1, 0)  # noqa: SLF001
+
+
+def test_dashboard_empty_states_guide_the_next_step(db, qtbot) -> None:
+    page = _dashboard(db, qtbot)
+    assert page._recent_stack.currentWidget() is page._recent_empty  # noqa: SLF001
+    assert page._recent_empty.action_button().text() == "Go to Devices"  # noqa: SLF001
+    with qtbot.waitSignal(page.request_navigate) as sig:
+        page._recent_empty.action_button().click()  # noqa: SLF001
+    assert sig.args == ["devices"]
+    _device(db, "a")
+    page.refresh()
+    assert not page._recent_empty.action_button().isVisibleTo(page)  # noqa: SLF001
+    assert page._recent_stack.currentWidget() is page._recent_empty  # noqa: SLF001
+
+
+def test_dashboard_lists_runs_and_devices_once_data_exists(db, qtbot) -> None:
+    a = _device(db, "a")
+    _run(db, a, RunStatus.SUCCESS)
+    page = _dashboard(db, qtbot)
+    assert page._recent_stack.currentWidget() is page._recent  # noqa: SLF001
+    assert page._recent_model.rowCount() == 1  # noqa: SLF001
+    assert page._overview.count() == 1  # noqa: SLF001
+    page.refresh()  # no stale rows after a second refresh
+    assert page._overview.count() == 1  # noqa: SLF001
+
+
+def test_dashboard_overview_caps_the_list(db, qtbot) -> None:
+    for i in range(9):
+        _device(db, f"d{i}")
+    page = _dashboard(db, qtbot)
+    assert page._overview.count() == 7  # 6 rows + the "+ 3 more" note  # noqa: SLF001
+
+
+# ── History ──────────────────────────────────────────────────────────────────
+
+def _history(db, tmp_path, qtbot) -> HistoryPage:
+    page = HistoryPage(db, _paths(tmp_path), runner=object())  # type: ignore[arg-type]
+    qtbot.addWidget(page)
+    page.refresh()
+    return page
+
+
+def _snap(db, dev, kind="normal", redacted=False, sha="aa" * 32) -> None:
+    SnapshotRepo(db).add(Snapshot(
+        device_id=dev.id or 0, taken_at_utc=datetime.now(UTC), sha256=sha,
+        path="/nonexistent", size=10, kind=kind, is_redacted=redacted,
+    ))
+
+
+def test_history_without_devices_shows_a_page_level_empty_state(db, tmp_path, qtbot) -> None:
+    page = _history(db, tmp_path, qtbot)
+    assert page._body.currentWidget() is page._no_devices  # noqa: SLF001
+    assert not page._restore_btn.isEnabled()  # noqa: SLF001
+
+
+def test_history_snapshot_kinds_become_badges_and_search_filters(db, tmp_path, qtbot) -> None:
+    dev = _device(db, "a")
+    _snap(db, dev, sha="11" * 32)
+    _snap(db, dev, kind="pre_restore", sha="22" * 32)
+    _snap(db, dev, redacted=True, sha="33" * 32)
+    page = _history(db, tmp_path, qtbot)
+    model = page._snapshot_model  # noqa: SLF001
+    pills = {tuple(model.index(r, 3).data(PILLS_ROLE)) for r in range(3)}
+    assert (("Pre-restore", "warning"),) in pills
+    assert (("Backup", "info"), ("Redacted", "warning")) in pills
+    assert model.index(0, 3).data(Qt.ItemDataRole.DisplayRole) in ("normal", "pre_restore")
+
+    table = page._snapshot_table  # noqa: SLF001
+    page._search.setText("pre-restore")  # noqa: SLF001
+    assert sum(not table.isRowHidden(r) for r in range(3)) == 1
+    page._search.setText("redacted")  # noqa: SLF001
+    assert sum(not table.isRowHidden(r) for r in range(3)) == 1
+    page._search.setText("333333")  # noqa: SLF001
+    assert sum(not table.isRowHidden(r) for r in range(3)) == 1
+    page._search.setText("nothing-like-this")  # noqa: SLF001
+    assert page._snap_stack.currentWidget() is page._snap_empty  # noqa: SLF001
+    page._search.setText("")  # noqa: SLF001
+    assert page._snap_stack.currentWidget() is table
+
+
+def test_history_actions_enable_only_with_a_selected_snapshot(db, tmp_path, qtbot) -> None:
+    dev = _device(db, "a")
+    page = _history(db, tmp_path, qtbot)
+    assert not page._restore_btn.isEnabled()  # noqa: SLF001
+    assert page._snap_stack.currentWidget() is page._snap_empty  # noqa: SLF001
+    _snap(db, dev)
+    page.refresh()
+    assert page._restore_btn.isEnabled()  # noqa: SLF001
+
+
+# ── Settings ─────────────────────────────────────────────────────────────────
+
+def test_settings_links_to_this_repository_not_the_legacy_one(db, tmp_path, qtbot) -> None:
+    page = SettingsPage(db, _paths(tmp_path))
+    qtbot.addWidget(page)
+    text = page._repo_link.text()  # noqa: SLF001
+    assert "Kmmadu/tidemark" in text
+    assert "AutoConfigBackup" not in text

@@ -1,25 +1,33 @@
-"""Dashboard page: stat cards, 'Backup all now', recent runs, daemon banner."""
+"""Dashboard page: backup health, recent activity and a device overview."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QTableView,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from tidemark.core.engine import BackupRunner
+from tidemark.gui.icons import bind_icon
 from tidemark.gui.models.run_model import RunTableModel
 from tidemark.gui.unlock import RetryOnce, Unlocker, guarded, park_worker
+from tidemark.gui.widgets.badge import Badge, ElidedLabel, Notice, run_status_pill
+from tidemark.gui.widgets.health_bar import HealthBar
+from tidemark.gui.widgets.page_header import EmptyState, PageHeader
 from tidemark.gui.widgets.stat_card import StatCard
+from tidemark.gui.widgets.table import PillDelegate, TidemarkTable
 from tidemark.gui.workers.backup_worker import BackupWorker
 from tidemark.store.db import Database
 from tidemark.store.repositories import DeviceRepo, RunRepo, SettingsRepo
+
+OVERVIEW_LIMIT = 6
 
 
 class DashboardPage(QWidget):
@@ -44,103 +52,204 @@ class DashboardPage(QWidget):
         self._parked_workers: list[BackupWorker] = []
         self._retry_guard: RetryOnce | None = None
 
-        # Banner: daemon status. Rewritten on every refresh; a backup
+        # Banner: scheduler status. Rewritten on every refresh; a backup
         # failure must not go here, because refresh() would erase it.
-        self._banner = QLabel("")
-        self._banner.setStyleSheet(
-            "background-color: #f4d03f; color: black; padding: 6px; "
-            "border-radius: 6px;"
-        )
-        self._banner.setVisible(False)
-
+        self._banner = Notice("info")
         # Error label: the last backup failure or locked-cancel. Separate
         # from the banner so refresh() does not overwrite it (F11). Cleared
         # on the next worker done and on the next finished_all.
-        self._error_label = QLabel("")
-        self._error_label.setStyleSheet(
-            "background-color: #f4c4c4; color: black; padding: 6px; "
-            "border-radius: 6px;"
-        )
-        self._error_label.setVisible(False)
-
-        title = QLabel("Dashboard")
-        title.setObjectName("title")
-        subtitle = QLabel("Backup status and quick actions")
-        subtitle.setObjectName("muted")
-
-        header = QVBoxLayout()
-        header.addWidget(self._banner)
-        header.addWidget(self._error_label)
-        header.addWidget(title)
-        header.addWidget(subtitle)
-
-        self._devices_card = StatCard("Managed devices", "configured in inventory")
-        self._backups_card = StatCard("Backup archives", "snapshots in git")
-        self._last_card = StatCard("Last backup", "latest successful run")
-        cards = QHBoxLayout()
-        for c in (self._devices_card, self._backups_card, self._last_card):
-            cards.addWidget(c)
-        cards.addStretch(1)
+        self._error_label = Notice("danger")
 
         self._backup_all = QPushButton("Backup all now")
         self._backup_all.setObjectName("primary")
+        bind_icon(self._backup_all, "backup", "on_accent", 18)
         self._backup_all.clicked.connect(self._on_backup_all)
+        header = PageHeader(
+            "Dashboard",
+            "Backup health and recent activity at a glance.",
+            [self._backup_all],
+        )
 
-        actions = QHBoxLayout()
-        actions.addWidget(self._backup_all)
-        actions.addStretch(1)
+        self._devices_card = StatCard("Devices", "in the inventory", "devices")
+        self._backups_card = StatCard("Snapshots", "stored in git", "archive")
+        self._last_card = StatCard("Last backup", "latest run", "clock")
+        self._health_card = StatCard("Backup health", "no devices yet", "shield")
+        cards = QHBoxLayout()
+        cards.setSpacing(16)
+        for c in (self._devices_card, self._backups_card, self._last_card, self._health_card):
+            cards.addWidget(c)
 
-        recent_label = QLabel("Recent runs")
-        recent_label.setObjectName("title")
-        self._recent = QTableView()
-        self._recent.horizontalHeader().setStretchLastSection(True)
-        self._recent.setAlternatingRowColors(True)
+        self._health_bar = HealthBar()
+
+        # Recent activity
+        self._recent = TidemarkTable()
+        self._recent.setAccessibleName("Recent backup runs")
+        self._recent.setItemDelegateForColumn(2, PillDelegate(self._recent))
         self._recent_model = RunTableModel([])
         self._recent.setModel(self._recent_model)
+        self._recent_empty = EmptyState("history")
+        self._recent_empty.action_clicked.connect(lambda: self.request_navigate.emit("devices"))
+        self._recent_stack = QStackedWidget()
+        self._recent_stack.addWidget(self._recent)
+        self._recent_stack.addWidget(self._recent_empty)
+        activity = self._panel("Recent activity", self._recent_stack)
+
+        # Device overview
+        self._overview = QVBoxLayout()
+        self._overview.setSpacing(0)
+        self._overview_holder = QWidget()
+        holder_lay = QVBoxLayout(self._overview_holder)
+        holder_lay.setContentsMargins(0, 0, 0, 0)
+        holder_lay.setSpacing(12)
+        holder_lay.addWidget(self._health_bar)
+        holder_lay.addLayout(self._overview)
+        holder_lay.addStretch(1)
+        overview = self._panel("Devices", self._overview_holder)
+
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        row.addWidget(activity, 5)
+        row.addWidget(overview, 3)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.addLayout(header)
-        layout.addSpacing(12)
+        layout.setContentsMargins(32, 28, 32, 28)
+        layout.setSpacing(24)
+        layout.addWidget(header)
+        layout.addWidget(self._banner)
+        layout.addWidget(self._error_label)
         layout.addLayout(cards)
-        layout.addLayout(actions)
-        layout.addSpacing(20)
-        layout.addWidget(recent_label)
-        layout.addWidget(self._recent, 1)
+        layout.addLayout(row, 1)
 
         self.refresh()
 
+    @staticmethod
+    def _panel(title: str, body: QWidget) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("panel")
+        label = QLabel(title)
+        label.setObjectName("sectionTitle")
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(20, 16, 20, 12)
+        lay.setSpacing(12)
+        lay.addWidget(label)
+        lay.addWidget(body, 1)
+        return panel
+
     def refresh(self) -> None:
-        device_repo = DeviceRepo(self._db)
-        devices = device_repo.list()
+        devices = DeviceRepo(self._db).list()
+        run_repo = RunRepo(self._db)
         self._devices_card.set_value(str(len(devices)))
 
         self._backups_card.set_value(str(self._count_snapshots()))
         latest = self._latest_run_overall()
         if latest is None:
             self._last_card.set_value("Never")
+            self._last_card.set_sub("no backups have run yet")
         else:
-            when, status = latest
-            self._last_card.set_value(when.replace("T", " ")[:16])
+            when, _status = latest
+            day, _, clock = when.replace(" ", "T").partition("T")
+            self._last_card.set_value(day)
+            self._last_card.set_sub(f"at {clock[:5]} UTC · latest run")
 
         runs_with_names: list = []
-        run_repo = RunRepo(self._db)
+        status: dict[int, str | None] = {}
         for dev in devices:
-            for r in run_repo.list_for_device(dev.id or 0, limit=5):
+            runs = run_repo.list_for_device(dev.id or 0, limit=5)
+            status[dev.id or 0] = runs[0].status.value if runs else None
+            for r in runs:
                 runs_with_names.append((dev.name, r))
         runs_with_names.sort(key=lambda pair: pair[1].id or 0, reverse=True)
         self._recent_model = RunTableModel(runs_with_names[:20])
         self._recent.setModel(self._recent_model)
+        self._recent.set_columns({0: 150, 1: 176, 2: 116, 4: "stretch"})
+        self._recent.setColumnHidden(3, True)
+        self._update_recent_empty(devices, runs_with_names)
+
+        self._update_health(devices, status)
+        self._update_overview(devices, status)
 
         daemon_status = SettingsRepo(self._db).get("daemon.status") or "not running"
         if daemon_status == "not running":
             self._banner.setText(
-                "The scheduler daemon is not running. Run "
-                "`tidemarkd` in a terminal, or start it via systemd (M4)."
+                "Backups run when you start them. Scheduled backups arrive "
+                "in a later version."
             )
             self._banner.setVisible(True)
         else:
             self._banner.setVisible(False)
+
+    def _update_recent_empty(self, devices: list, runs: list) -> None:
+        if runs:
+            self._recent_stack.setCurrentWidget(self._recent)
+        elif devices:
+            self._recent_empty.set_content(
+                "No backups yet",
+                "Run your first backup to see activity here.",
+            )
+            self._recent_stack.setCurrentWidget(self._recent_empty)
+        else:
+            self._recent_empty.set_content(
+                "No devices yet",
+                "Add a device first, then back it up from here.",
+                "Go to Devices",
+            )
+            self._recent_stack.setCurrentWidget(self._recent_empty)
+
+    def _update_health(self, devices: list, status: dict[int, str | None]) -> None:
+        ok = sum(1 for d in devices if status.get(d.id or 0) in ("success", "unchanged"))
+        failed = sum(1 for d in devices if status.get(d.id or 0) == "failed")
+        never = len(devices) - ok - failed
+        self._health_bar.set_counts(ok, failed, never)
+        if not devices:
+            value, tone, sub = "—", None, "no devices yet"
+        elif failed:
+            value, tone = "Needs attention", "danger"
+            sub = f"{failed} failed · {ok} ok · {never} not run"
+        elif never:
+            value, tone = "Incomplete", "warning"
+            sub = f"{ok} ok · {never} not run yet"
+        else:
+            value, tone, sub = "Healthy", "success", f"all {ok} devices backed up"
+        self._health_card.set_value(value)
+        self._health_card.set_tone(tone)
+        self._health_card.set_sub(sub)
+
+    def _update_overview(self, devices: list, status: dict[int, str | None]) -> None:
+        while self._overview.count():
+            item = self._overview.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)  # leave the layout at once, no ghost row
+                widget.deleteLater()
+        self._health_bar.setVisible(bool(devices))
+        if not devices:
+            hint = QLabel("Devices you add will appear here with their latest result.")
+            hint.setObjectName("muted")
+            hint.setWordWrap(True)
+            self._overview.addWidget(hint)
+            return
+        for dev in devices[:OVERVIEW_LIMIT]:
+            self._overview.addWidget(self._overview_row(dev, status.get(dev.id or 0)))
+        extra = len(devices) - OVERVIEW_LIMIT
+        if extra > 0:
+            more = QLabel(f"+ {extra} more on the Devices page")
+            more.setObjectName("muted")
+            self._overview.addWidget(more)
+
+    @staticmethod
+    def _overview_row(dev, last_status: str | None) -> QWidget:  # noqa: ANN001
+        row = QWidget()
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 8, 0, 8)
+        lay.setSpacing(12)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.addWidget(ElidedLabel(dev.name))
+        names.addWidget(ElidedLabel(dev.host, "muted"))
+        lay.addLayout(names, 1)
+        pill = ("Paused", "neutral") if not dev.enabled else run_status_pill(last_status)
+        lay.addWidget(Badge(*pill), 0, Qt.AlignmentFlag.AlignVCenter)
+        return row
 
     def _count_snapshots(self) -> int:
         row = self._db.conn.execute(
