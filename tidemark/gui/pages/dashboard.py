@@ -209,7 +209,8 @@ class DashboardPage(QWidget):
             value, tone = "Incomplete", "warning"
             sub = f"{ok} ok · {never} not run yet"
         else:
-            value, tone, sub = "Healthy", "success", f"all {ok} devices backed up"
+            noun = "device" if ok == 1 else "devices"
+            value, tone, sub = "Healthy", "success", f"all {ok} {noun} backed up"
         self._health_card.set_value(value)
         self._health_card.set_tone(tone)
         self._health_card.set_sub(sub)

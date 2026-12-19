@@ -6,6 +6,10 @@ A Linux desktop app and command-line tool that backs up network device configura
 
 Everything runs on your machine. There is no server, no account and no cloud service.
 
+![Tidemark dashboard](docs/images/dashboard.png)
+
+![Tidemark device inventory](docs/images/devices.png)
+
 ## What it does today (v0.1)
 
 - **Back up** devices on demand, one or all, from the GUI or the CLI.

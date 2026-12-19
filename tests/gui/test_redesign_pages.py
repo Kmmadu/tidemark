@@ -400,3 +400,14 @@ def test_backup_result_is_announced_so_unchanged_is_visible(db, qtbot) -> None:
 
     page._on_backup_finished_one(SimpleNamespace(status=RunStatus.SUCCESS))  # noqa: SLF001
     assert "new snapshot" in notice.text()
+
+
+def test_health_sub_label_is_grammatical_for_one_and_many(db, qtbot) -> None:
+    a = _device(db, "a")
+    _run(db, a, RunStatus.SUCCESS)
+    page = _dashboard(db, qtbot)
+    assert page._health_card._sub.text() == "all 1 device backed up"  # noqa: SLF001
+    b = _device(db, "b")
+    _run(db, b, RunStatus.SUCCESS)
+    page.refresh()
+    assert page._health_card._sub.text() == "all 2 devices backed up"  # noqa: SLF001

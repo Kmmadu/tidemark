@@ -110,7 +110,7 @@ class DevicesPage(QWidget):
 
         # Inventory panel: search, import, bulk backup, table or empty state.
         self._search = QLineEdit()
-        self._search.setPlaceholderText("Filter by name or host…")
+        self._search.setPlaceholderText("Search devices…")
         self._search.setClearButtonEnabled(True)
         self._search.setMinimumWidth(140)
         self._search.setMaximumWidth(320)
