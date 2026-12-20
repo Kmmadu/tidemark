@@ -87,6 +87,7 @@ from tidemark.core.restore import (
 )
 from tidemark.core.restore_risk_ios import Severity
 from tidemark.daemon import notify, schedule
+from tidemark.store import export as export_mod
 from tidemark.store.credentials import (
     CredentialStore,
     CredentialStoreFactory,
@@ -631,6 +632,45 @@ def cmd_history(args: argparse.Namespace) -> int:
                 f"{run.id:<6}{_fmt_utc(run.started_at_utc.isoformat()):<22}"
                 f"{run.status.value:<12}{snap:<10}{err}"
             )
+        return 0
+    finally:
+        ctx.close()
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    paths = default_paths()
+    paths.ensure_dirs()
+    ctx = _Context(paths)
+    try:
+        device = DeviceRepo(ctx.db).get_by_name(args.device)
+        if device is None:
+            _warn(f"device {args.device!r} not found")
+            return 1
+        snaps = SnapshotRepo(ctx.db)
+        if args.snapshot is not None:
+            snap = snaps.get_by_id(args.snapshot)
+            if snap is None or snap.device_id != device.id:
+                _warn(f"snapshot {args.snapshot} not found for {device.name}")
+                return 1
+        else:
+            snap = snaps.latest_for_device(device.id or 0)
+            if snap is None:
+                _warn(f"{device.name} has no snapshots yet")
+                return 1
+        dest = args.output or Path(
+            export_mod.suggested_filename(device.name, snap, device.profile_id))
+        try:
+            out = export_mod.export_snapshot(
+                ctx.db, ConfigRepo(paths.configs_git_dir), snap, dest,
+                allow_redacted=args.allow_redacted, overwrite=args.force,
+            )
+        except export_mod.ExportError as exc:
+            _warn(f"{exc}" + (" Use --force to replace it." if "already exists" in str(exc) else ""))
+            return 1
+        print(f"saved snapshot {snap.id} of {device.name} to {out} (readable only by you)")
+        hint = export_mod.load_hint(device.profile_id)
+        if hint:
+            print(hint.replace("<name>", out.name))
         return 0
     finally:
         ctx.close()
@@ -1375,6 +1415,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_h = sub.add_parser("history", help="Recent runs for a device.")
     p_h.add_argument("--device", required=True)
     p_h.set_defaults(func=cmd_history)
+
+    p_e = sub.add_parser("export", help="Save a snapshot to a file, to load onto a device.")
+    p_e.add_argument("device")
+    p_e.add_argument("--snapshot", type=int, help="Snapshot id (default: the latest).")
+    p_e.add_argument("-o", "--output", type=Path, help="File to write.")
+    p_e.add_argument("--force", action="store_true", help="Replace an existing file.")
+    p_e.add_argument("--allow-redacted", action="store_true",
+                     help="Export even if the snapshot was saved with secrets removed.")
+    p_e.set_defaults(func=cmd_export)
 
     p_d = sub.add_parser("diff", help="Diff two snapshots.")
     p_d.add_argument("device")

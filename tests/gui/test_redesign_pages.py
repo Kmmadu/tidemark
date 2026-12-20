@@ -579,3 +579,89 @@ def test_settings_sound_switch_saves_and_test_reports_a_silent_player(
     assert notify.sound_enabled(db) is False
     page._alert_test.click()  # sound off: not attempted, so not reported
     assert "sound could not be played" not in page._alert_status.text()
+
+
+# ── Export snapshot ─────────────────────────────────────────────────────────
+
+def _stored_snapshot(db, paths, name="chr-lab", profile="mikrotik_routeros", redacted=False):
+    from tidemark.store.git_repo import ConfigRepo
+    dev = DeviceRepo(db).add(Device(
+        name=name, host=f"{name}.lab", port=22, profile_id=profile,
+        credential_ref="default", enabled=True,
+    ))
+    text = "/ip address add address=10.0.0.1/24 interface=ether1\n"
+    when = datetime(2026, 12, 19, 22, 10, tzinfo=UTC)
+    path, _c, sha = ConfigRepo(paths.configs_git_dir).store_normal(name, text, when)
+    snap = SnapshotRepo(db).add(Snapshot(
+        device_id=dev.id or 0, taken_at_utc=when, sha256="bb" * 32, path=str(path),
+        size=len(text), commit_sha=sha, is_redacted=redacted,
+    ))
+    RunRepo(db).add(BackupRun(
+        device_id=dev.id or 0, started_at_utc=when, finished_at_utc=when,
+        status=RunStatus.SUCCESS, snapshot_id=snap.id,
+    ))
+    return text
+
+
+def test_history_export_button_needs_a_selected_snapshot(db, tmp_path, qtbot) -> None:
+    page = _history(db, tmp_path, qtbot)
+    assert not page._export_btn.isEnabled()
+    paths = _paths(tmp_path)
+    _stored_snapshot(db, paths)
+    page = HistoryPage(db, paths, runner=object())  # type: ignore[arg-type]
+    qtbot.addWidget(page)
+    page.refresh()
+    assert page._export_btn.isEnabled()
+
+
+def test_history_export_saves_the_file_and_explains_how_to_load_it(
+    db, tmp_path, qtbot, monkeypatch,
+) -> None:
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    paths = _paths(tmp_path)
+    text = _stored_snapshot(db, paths)
+    page = HistoryPage(db, paths, runner=object())  # type: ignore[arg-type]
+    qtbot.addWidget(page)
+    page.refresh()
+    target = tmp_path / "chr-lab.rsc"
+    offered: list[str] = []
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: (offered.append(a[2]) or str(target), "")))
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "information",
+                        staticmethod(lambda _p, _t, body: shown.append(body)))
+    page._export_btn.click()
+    assert Path(offered[0]).name == "chr-lab-2026-12-19-2210.rsc"
+    assert target.read_text() == text
+    assert "/import file-name=chr-lab.rsc" in shown[0]
+    assert "keep it private" in shown[0]
+
+
+def test_history_export_cancel_writes_nothing(db, tmp_path, qtbot, monkeypatch) -> None:
+    from PySide6.QtWidgets import QFileDialog
+    paths = _paths(tmp_path)
+    _stored_snapshot(db, paths)
+    page = HistoryPage(db, paths, runner=object())  # type: ignore[arg-type]
+    qtbot.addWidget(page)
+    page.refresh()
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: ("", "")))
+    page._export_btn.click()
+    assert list(tmp_path.glob("*.rsc")) == []
+
+
+def test_history_export_of_redacted_snapshot_asks_first(
+    db, tmp_path, qtbot, monkeypatch,
+) -> None:
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    paths = _paths(tmp_path)
+    _stored_snapshot(db, paths, redacted=True)
+    page = HistoryPage(db, paths, runner=object())  # type: ignore[arg-type]
+    qtbot.addWidget(page)
+    page.refresh()
+    dialog_opened: list[bool] = []
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: dialog_opened.append(True) or ("", "")))
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.StandardButton.No))
+    page._export_btn.click()
+    assert dialog_opened == []  # declined: never reached the file dialog

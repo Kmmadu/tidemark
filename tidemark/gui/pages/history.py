@@ -7,10 +7,12 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -33,6 +35,7 @@ from tidemark.gui.widgets.diff_viewer import DiffViewer
 from tidemark.gui.widgets.page_header import EmptyState, PageHeader
 from tidemark.gui.widgets.table import PillDelegate, TidemarkTable
 from tidemark.gui.wizard.restore_wizard import RestoreWizard
+from tidemark.store import export as export_mod
 from tidemark.store.db import Database
 from tidemark.store.git_repo import ConfigRepo
 from tidemark.store.paths import Paths
@@ -65,10 +68,13 @@ class HistoryPage(QWidget):
         self._restore_btn.setObjectName("primary")
         bind_icon(self._restore_btn, "restore", "on_accent", 18)
         self._restore_btn.clicked.connect(self._on_restore)
+        self._export_btn = QPushButton("Export snapshot…")
+        bind_icon(self._export_btn, "export", "text", 18)
+        self._export_btn.clicked.connect(self._on_export)
         header = PageHeader(
             "History",
-            "Browse saved configurations, compare changes and restore a snapshot.",
-            [self._restore_btn],
+            "Browse saved configurations, compare changes, export or restore a snapshot.",
+            [self._export_btn, self._restore_btn],
         )
 
         self._device_combo = QComboBox()
@@ -254,27 +260,7 @@ class HistoryPage(QWidget):
             return None
 
     def _read_snapshot(self, snap) -> str:  # noqa: ANN001
-        commit_sha = getattr(snap, "commit_sha", None)
-        if commit_sha:
-            device = DeviceRepo(self._db).get_by_id(snap.device_id)
-            if device is None:
-                return ""
-            rel = f"{device.name}/running.cfg"
-            if snap.kind == "pre_restore":
-                try:
-                    rel = str(
-                        Path(snap.path).resolve().relative_to(self._config_repo.root)
-                    )
-                except ValueError:
-                    return ""
-            try:
-                return self._config_repo.read_at(commit_sha, rel)
-            except Exception:
-                pass
-        try:
-            return Path(snap.path).read_text(encoding="utf-8")
-        except OSError:
-            return ""
+        return export_mod.read_snapshot_text(self._db, self._config_repo, snap)
 
     def _previous_snapshot_of(self, snap):  # noqa: ANN001, ANN201
         snaps = SnapshotRepo(self._db).list_for_device(snap.device_id, limit=200)
@@ -286,6 +272,7 @@ class HistoryPage(QWidget):
     def _sync_actions(self) -> None:
         has = self._selected_snapshot() is not None
         self._restore_btn.setEnabled(has)
+        self._export_btn.setEnabled(has)
         self._diff_prev_btn.setEnabled(has)
 
     def _on_snapshot_selected(self) -> None:
@@ -315,6 +302,47 @@ class HistoryPage(QWidget):
     def _on_diff_prev(self) -> None:
         self._on_snapshot_selected()
         self._tabs.setCurrentWidget(self._diff_viewer)
+
+    def _on_export(self) -> None:
+        snap = self._selected_snapshot()
+        if snap is None:
+            return
+        device = DeviceRepo(self._db).get_by_id(snap.device_id)
+        if device is None:
+            return
+        allow_redacted = False
+        if snap.is_redacted:
+            answer = QMessageBox.question(
+                self, "Export a redacted snapshot?",
+                "This snapshot was saved with secrets removed. The file will contain "
+                "markers instead of passwords, so it cannot rebuild a device.\n\n"
+                "Export it anyway, for reference?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            allow_redacted = True
+        name = export_mod.suggested_filename(device.name, snap, device.profile_id)
+        chosen, _filter = QFileDialog.getSaveFileName(
+            self, "Export snapshot", str(Path.home() / name))
+        if not chosen:
+            return
+        try:
+            out = export_mod.export_snapshot(
+                self._db, self._config_repo, snap, Path(chosen),
+                allow_redacted=allow_redacted, overwrite=True,
+            )
+        except (export_mod.ExportError, OSError) as exc:
+            QMessageBox.warning(self, "Could not export", str(exc))
+            return
+        note = export_mod.load_hint(device.profile_id).replace("<name>", out.name)
+        QMessageBox.information(
+            self, "Snapshot exported",
+            f"Saved to {out}\n\n"
+            + (note + "\n\n" if note else "")
+            + "The file can contain secrets. It is readable only by you; keep it private.",
+        )
 
     def _on_restore(self) -> None:
         snap = self._selected_snapshot()

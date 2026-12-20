@@ -21,6 +21,17 @@ Everything runs on your machine. There is no server, no account and no cloud ser
 - **Protect your accounts.** After two rejected logins on a credential, Tidemark stops trying it on the other devices that share it, so a wrong password cannot lock out a fleet.
 - **Keep secrets out of storage if you ask.** With `store_raw` off (Settings page), secrets are replaced by a marker before anything is hashed or written (Cisco IOS and MikroTik RouterOS only; see Limits).
 
+## Export a backup to a file
+
+In **History**, select a snapshot and press **Export snapshot…**, or from the command line:
+
+```
+tidemark export chr-lab                  # the latest snapshot
+tidemark export chr-lab --snapshot 5 -o chr-lab.rsc
+```
+
+For MikroTik the file is an `/export terse` script. Upload it to the router (Winbox: Files) and run `/import file-name=chr-lab.rsc verbose=yes` in a terminal. RouterOS leaves passwords and keys out of exports, so set those again afterwards, and ports named in the file must exist on the new board. The file is readable only by you.
+
 ## Daily backups
 
 Turn them on in **Settings → Automatic backups**, or from the command line:

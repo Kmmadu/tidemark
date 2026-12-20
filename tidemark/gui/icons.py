@@ -49,6 +49,10 @@ _SHAPES: dict[str, str] = {
         '<path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>'
     ),
     "pulse": '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+    "export": (
+        '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>'
+        '<path d="m17 8-5-5-5 5M12 3v12"/>'
+    ),
     "backup": '<path d="M12 17V3"/><path d="m6 11 6 6 6-6"/><path d="M19 21H5"/>',
     "pause": '<rect x="14" y="4" width="4" height="16" rx="1"/>'
              '<rect x="6" y="4" width="4" height="16" rx="1"/>',

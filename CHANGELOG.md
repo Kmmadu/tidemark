@@ -3,6 +3,7 @@
 ## 0.2.0 - 2026-12-19
 
 Added
+- Export snapshot: a button on the History page and `tidemark export DEVICE [--snapshot ID] [-o FILE]` save any stored snapshot as a file (`.rsc` for MikroTik, `.cfg` otherwise), readable only by you. For MikroTik the message says how to load it with `/import`. Snapshots saved with secrets removed are refused unless you confirm.
 - Desktop alert when an automatic backup fails or cannot start, listing the devices and a short reason with secrets removed. A warning sound plays with it. Turn the notification and the sound on or off, and send a test, in Settings. Needs `notify-send` (package `libnotify-bin`); the sound uses `canberra-gtk-play`, `paplay` or `pw-play`.
 - Settings page: an Automatic backups section with an on/off switch and a time of day. The Dashboard shows the schedule and the next backup. Not available in demo mode, or while credentials are in the encrypted file.
 - `tidemark schedule install --time HH:MM | remove | status`: a daily backup through a systemd user timer. A missed run happens at the next start.
