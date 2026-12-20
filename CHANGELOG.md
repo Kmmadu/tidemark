@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+Removed
+- The old AutoConfigBackup Flask app (`legacy/`). Its last commit is tagged `legacy-final`. Importing an old `devices.yaml` still works.
+
 ## 0.2.1 - 2026-12-20
 
 Added

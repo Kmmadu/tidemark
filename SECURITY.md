@@ -12,6 +12,6 @@ Tidemark is a one-person project. I will acknowledge a report as soon as I can a
 
 In scope: credential handling, redaction gaps (a secret that survives with `store_raw` off), restore safety (anything that sends configuration without the confirmations described in [docs/safety-model.md](docs/safety-model.md)), path handling for device names, and the login-lockout breaker.
 
-Out of scope: anything that needs an attacker who already controls your user account, and the frozen `legacy/` application.
+Out of scope: anything that needs an attacker who already controls your user account, and the old AutoConfigBackup application, which is no longer in the repository (tag `legacy-final`).
 
 The design and its known limits are in [docs/safety-model.md](docs/safety-model.md).

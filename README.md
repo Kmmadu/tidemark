@@ -151,7 +151,7 @@ CI runs the suite on Python 3.11, 3.12 and 3.13, fails if the GUI tests were ski
 
 ## History
 
-Tidemark replaces AutoConfigBackup, an earlier Flask web dashboard. That code is kept, frozen, in [legacy/](legacy/).
+Tidemark replaces AutoConfigBackup, an earlier Flask web dashboard. That code is no longer in this repository. The last commit that contains it is tagged `legacy-final` (`git checkout legacy-final`). It has known security problems, so do not run it on a real network.
 
 ## Author
 

@@ -31,10 +31,6 @@ logs/
 *~
 .DS_Store
 
-# Flask
-instance/
-.webassets-cache
-
 # pytest
 .pytest_cache/
 .coverage
@@ -43,8 +39,6 @@ htmlcov/
 # MyPy
 .mypy_cache/
 
-# Project specific
-In_progress.png
 *.pyc
 *.pyo
 *.pyd
@@ -56,15 +50,11 @@ In_progress.png
 # Temporary files
 *.tmp
 *.temp
-__pycache__/
-*.pyc
 *.egg-info/
 
 # Packaging and tooling
-*.egg-info/
 build/
 dist/
 .ruff_cache/
-.mypy_cache/
 junit.xml
 .venv/

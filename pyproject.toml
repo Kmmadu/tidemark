@@ -42,7 +42,7 @@ tidemark-gui = "tidemark.gui.app:main"
 
 [tool.setuptools.packages.find]
 include = ["tidemark*"]
-exclude = ["legacy*", "tests*"]
+exclude = ["tests*"]
 
 # The vendor profiles are YAML files read at run time. Without this they are
 # left out of the wheel and an installed (non-editable) Tidemark cannot load a
@@ -53,7 +53,7 @@ exclude = ["legacy*", "tests*"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["legacy", "static", "templates", "backups", "logs"]
+extend-exclude = ["backups", "logs"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
