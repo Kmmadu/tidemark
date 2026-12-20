@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+# Remove the private environment. Backups, settings and credentials live in the
+# user's own folders and are never touched.
+case "$1" in
+  remove|upgrade|deconfigure|failed-upgrade)
+    rm -rf /opt/tidemark/venv
+    rmdir /opt/tidemark 2>/dev/null || true
+    ;;
+esac
+exit 0

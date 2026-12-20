@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Tidemark
+Comment=Back up, compare and safely restore network device configs
+Exec=/usr/bin/tidemark-gui
+Icon=tidemark
+Terminal=false
+Categories=Network;System;Utility;
+StartupWMClass=tidemark
+StartupNotify=true

@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+umask 022
+if [ "$1" = "configure" ]; then
+  venv=/opt/tidemark/venv
+  rm -rf "$venv"
+  mkdir -p /opt/tidemark
+  python3 -m venv "$venv"
+  if ! "$venv/bin/pip" install --disable-pip-version-check --no-cache-dir \
+        "/usr/lib/tidemark/@WHEEL@[gui]"; then
+    echo "tidemark: could not download the Python packages it needs." >&2
+    echo "tidemark: connect to the internet, then run: sudo dpkg --configure tidemark" >&2
+    rm -rf "$venv"
+    exit 1
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+  fi
+fi
+exit 0

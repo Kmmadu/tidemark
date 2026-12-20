@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 - 2026-12-20
+
+Added
+- A Debian package, `packaging/deb/build.sh`, that installs with `sudo apt install ./tidemark_<version>_all.deb`: commands on the PATH, an app-menu entry with the logo, and a private Python environment in `/opt/tidemark`.
+
+Changed
+- The `gui` extra now installs `PySide6-Essentials` instead of the full `PySide6` (about 300 MB instead of 740 MB). Tidemark uses only modules that Essentials includes.
+
 ## 0.2.0 - 2026-12-19
 
 Added

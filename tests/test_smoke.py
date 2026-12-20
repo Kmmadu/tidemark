@@ -25,7 +25,7 @@ _FORBIDDEN_IMPORT = re.compile(
 def test_version_string() -> None:
     import tidemark
 
-    assert tidemark.__version__ == "0.2.0"
+    assert tidemark.__version__ == "0.2.1"
 
 
 def test_cli_main_importable() -> None:
@@ -41,7 +41,7 @@ def test_cli_version_runs() -> None:
         text=True,
         check=True,
     ).stdout.strip()
-    assert out == "tidemark 0.2.0"
+    assert out == "tidemark 0.2.1"
 
 
 @pytest.mark.parametrize(

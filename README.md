@@ -64,7 +64,15 @@ Failures also show in the run history and make the command exit with status 1. `
 
 ## Install
 
-Python 3.11 or newer. From a clone:
+**Ubuntu and Debian (recommended).** Download `tidemark_<version>_all.deb` from the [latest release](https://github.com/Kmmadu/tidemark/releases/latest), then:
+
+```
+sudo apt install ./tidemark_0.2.1_all.deb
+```
+
+This puts `tidemark` and `tidemark-gui` on your PATH and adds Tidemark, with its logo, to your app menu. It needs Python 3.11 or newer (Ubuntu 24.04 or later) and an internet connection while installing, because it downloads its Python libraries into a private folder, `/opt/tidemark`. Removing it with `sudo apt remove tidemark` deletes that folder and leaves your devices, backups and credentials untouched.
+
+**From a clone** (for development), Python 3.11 or newer:
 
 ```
 git clone https://github.com/Kmmadu/tidemark.git

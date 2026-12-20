@@ -1,0 +1,17 @@
+Package: tidemark
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: all
+Depends: python3 (>= 3.11), python3-venv
+Recommends: libnotify-bin, libxcb-cursor0, libegl1, libxkbcommon0, libfontconfig1, sound-theme-freedesktop
+Maintainer: Kingsley Mmadubugwu <kmmadu@users.noreply.github.com>
+Homepage: https://github.com/Kmmadu/tidemark
+Description: Back up, compare and safely restore network device configs
+ Tidemark backs up network device configurations over SSH, keeps every change
+ as a snapshot in a local git repository, shows differences between snapshots
+ and can restore Cisco IOS configurations with a typed confirmation.
+ .
+ The post-install step builds a private Python environment in /opt/tidemark and
+ downloads the Python dependencies (including PySide6) from PyPI, so installing
+ needs an internet connection.

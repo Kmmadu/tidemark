@@ -80,3 +80,30 @@ jobs:
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/clean/bin/tidemark" --version
           "$RUNNER_TEMP/clean/bin/python" -c "from tidemark.core.profiles import ProfileRegistry as R; ids = R().ids(); assert len(ids) >= 10, ids; print(len(ids), 'profiles load from the installed package')"
+
+  deb:
+    # Builds the Debian package and installs it the way a person would, with
+    # apt, then runs the installed commands.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the package
+        run: |
+          python3 -m pip install --upgrade pip wheel
+          packaging/deb/build.sh
+      - name: Install it with apt
+        run: sudo apt-get install -y ./dist/tidemark_*_all.deb
+      - name: The installed commands run
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          tidemark --version
+          /opt/tidemark/venv/bin/python -c "from PySide6.QtWidgets import QApplication; from tidemark.gui.main_window import MainWindow; from tidemark.gui import demo; app = QApplication([]); ctx = demo.make_context(); MainWindow(ctx.db, ctx.paths, ctx.runner, demo=True).show(); print('gui starts')"
+          test -f /usr/share/applications/tidemark.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/tidemark.svg
+      - name: Removing it cleans up
+        run: |
+          sudo apt-get remove -y tidemark
+          test ! -e /opt/tidemark
+          test ! -e /usr/bin/tidemark
